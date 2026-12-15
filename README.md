@@ -68,6 +68,14 @@ npm run build
 
 `npm run build` 결과는 `dist/`에 생기며, 모든 경로가 상대 경로라서 하위 폴더에 올려도 동작합니다.
 
+### GitHub Pages 배포 (자동)
+
+`.github/workflows/deploy.yml`이 푸시될 때마다 게임을 빌드해 GitHub Pages에 올립니다.
+
+- 주소: https://nabi-buter.github.io/backmirror/
+- 최초 1회 설정: 저장소 **Settings → Pages → Build and deployment → Source**를 **GitHub Actions**로 바꾼다.
+- 배포 상태는 저장소의 **Actions** 탭에서 확인한다. 설정을 바꾼 뒤에는 거기서 워크플로를 다시 실행(Re-run)하면 된다.
+
 ### itch.io에 올리기
 
 1. `npm run build`
