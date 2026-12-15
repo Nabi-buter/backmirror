@@ -7,7 +7,7 @@ export class Input {
     this.keys = new Set();
     this.mouseDX = 0; this.mouseDY = 0;
     this.rmb = false;
-    this.touch = { left: false, right: false, gas: false, brake: false, mirror: false };
+    this.touch = { left: false, right: false, gas: false, brake: false, mirror: false, drift: false };
     this.pressedOnce = new Set();
     this.locked = false;
     this.padPrev = {};
@@ -43,7 +43,7 @@ export class Input {
       el.addEventListener('touchcancel', off, { passive: false });
     };
     bindTouch('t-left', 'left'); bindTouch('t-right', 'right');
-    bindTouch('t-gas', 'gas'); bindTouch('t-brake', 'brake'); bindTouch('t-mirror', 'mirror');
+    bindTouch('t-gas', 'gas'); bindTouch('t-brake', 'brake'); bindTouch('t-mirror', 'mirror'); bindTouch('t-drift', 'drift');
   }
 
   lock() {
@@ -73,6 +73,7 @@ export class Input {
     let mirror = k.has('Space') || this.rmb || this.touch.mirror;
     let sideL = k.has('KeyQ'), sideR = k.has('KeyE');
     let horn = k.has('KeyH');
+    let drift = k.has('ShiftLeft') || k.has('ShiftRight') || this.touch.drift;
     let lookX = 0, lookY = 0;
     let pause = this.pressed('Escape') || this.pressed('KeyP');
 
@@ -88,7 +89,9 @@ export class Input {
       if (pad.buttons[1]?.pressed) brake = 1;
       if (pad.buttons[4]?.pressed) mirror = true;
       if (pad.buttons[5]?.pressed) sideR = true;
-      if (pad.buttons[2]?.pressed) sideL = true;
+      if (pad.buttons[2]?.pressed) drift = true;
+      if (pad.buttons[14]?.pressed) sideL = true;
+      if (pad.buttons[15]?.pressed) sideR = true;
       if (pad.buttons[3]?.pressed) horn = true;
       lookX = dz(pad.axes[2] || 0) * 12; lookY = dz(pad.axes[3] || 0) * 12;
       const start = pad.buttons[9]?.pressed;
@@ -102,7 +105,7 @@ export class Input {
     const sens = settings.sens * 0.0022;
     const inv = settings.invert ? -1 : 1;
     const out = {
-      throttle, brake, steer: Math.max(-1, Math.min(1, steer)), mirror, sideL, sideR, horn, pause,
+      throttle, brake, steer: Math.max(-1, Math.min(1, steer)), drift, mirror, sideL, sideR, horn, pause,
       lookDX: (this.mouseDX + lookX) * sens, lookDY: (this.mouseDY + lookY) * sens * inv,
       anyLook: Math.abs(this.mouseDX) + Math.abs(lookX) > 0.5,
       skip: this.pressed('Space') || this.pressed('Enter') || this.padConfirm,

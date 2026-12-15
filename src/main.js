@@ -335,7 +335,7 @@ class Game {
     audio.update({
       dt,
       rpm: this.car?.rpm ?? 0, throttle: this.car?.throttle ?? 0, speed: this.car?.speed ?? 0,
-      offroad: this.car?.offroad ?? 0, slip: this.car?.slip ?? 0,
+      offroad: this.car?.offroad ?? 0, slip: Math.max(this.car?.slip ?? 0, (this.car?.skid ?? 0) * 0.8),
       fear: this.state === 'playing' ? this.fear : 0,
       closeness: this.state === 'playing' ? clamp(1 - (this.gap - 3) / 40, 0, 1) : 0,
       pan: 0, horn: this.state === 'playing' && inp.horn,
@@ -378,7 +378,7 @@ class Game {
         this.monster.setVisible(true);
       }
       this.runTime += dt;
-      this.env.update(dt, car.pos, _v.set(Math.sin(car.yaw) * car.speed, 0, Math.cos(car.yaw) * car.speed), true);
+      this.env.update(dt, car.pos, _v.set(Math.sin(car.velYaw) * car.speed, 0, Math.cos(car.velYaw) * car.speed), true);
     }
     if (this.state === 'menu') {
       // cinematic camera ahead of the car looking back
@@ -444,7 +444,7 @@ class Game {
       crash: (k, type) => {
         if (BOT) (window.__log ||= []).push(['crash', type, Math.round(car.s), +car.lat.toFixed(1), +k.toFixed(2)]);
         // a crash is punishment enough: the creature closes in, but does not pounce while you recover
-        this.crashGrace = 4 + 2 * k;
+        this.crashGrace = 4.5 + 2 * k;
         if (this.surgeT > 0) this.surgeT = 0;
         audio.crash(k);
         this.shake = Math.max(this.shake, k * 1.2);
@@ -479,8 +479,8 @@ class Game {
       // Clean driving holds it there, mistakes let it in, and it never drops below a floor pace,
       // so stopping (a crash, an empty tank) is what really kills you.
       const prog = endless ? clamp(ts / 500, 0, 1) : clamp((car.s - START_S) / (GOAL_S - START_S - 300), 0, 1);
-      const floor = endless ? 17 + 11 * clamp(ts / 400, 0, 1) : 17 + 6 * clamp(ts / 240, 0, 1);
-      let want = endless ? lerp(75, 22, prog) : lerp(75, 36, prog);
+      const floor = endless ? 17 + 11 * clamp(ts / 400, 0, 1) : 16 + 6 * clamp(ts / 240, 0, 1);
+      let want = endless ? lerp(78, 24, prog) : lerp(80, 42, prog);
       want -= clamp(this.unwatched - 3, 0, 12) * 1.5;          // look away and it creeps in
       this.paceV = damp(this.paceV ?? car.speed, Math.max(0, car.speed), 1.5, dt);
       let vm = clamp(this.paceV + clamp((this.gap - want) * 0.18, -6, 12), floor, 44);
@@ -549,7 +549,7 @@ class Game {
 
     // camera feel
     this.applyCamera(dt);
-    this.env.update(dt, car.pos, _v.set(Math.sin(car.yaw) * car.speed, 0, Math.cos(car.yaw) * car.speed), true);
+    this.env.update(dt, car.pos, _v.set(Math.sin(car.velYaw) * car.speed, 0, Math.cos(car.velYaw) * car.speed), true);
 
     ui.hud({
       endless: this.mode === 'endless', dist: car.distance, remain: GOAL_S - car.s, fuel: car.fuel,
@@ -623,7 +623,7 @@ class Game {
     this.roll = damp(this.roll || 0, clamp(-car.latAccel * 0.0025, -0.04, 0.04), 5, dt);
     const roll = this.roll * (settings.shake ? 1 : 0.4);
     // the driver's eyes lead into a bend a little
-    this.headYaw = damp(this.headYaw || 0, this.mirrorFocus ? 0 : clamp(car.yawRate * 0.12, -0.07, 0.07), 3, dt);
+    this.headYaw = damp(this.headYaw || 0, this.mirrorFocus ? 0 : clamp(car.yawRate * 0.12, -0.07, 0.07) + clamp(-car.slipAngle * 0.55, -0.4, 0.4), 3, dt);
     this.camera.position.set(sx + roll * 0.4, sy + heave * shakeOn, 0);
     this.camera.rotation.set(L.pitch + (sy * 0.8 + ridePitch) * shakeOn, Math.PI + L.yaw + this.headYaw + sx * 0.5, roll + sx * 0.5);
     // glancing at a mirror narrows the view a little, like focusing on it
@@ -687,7 +687,7 @@ class Game {
     h.offT = car.offroad > 0.5 ? h.offT + dt : 0;
     if (h.offT > 1.2) { h.offT = -6; ui.hint(t('hint.offroad'), 2); }
     h.curveT -= dt;
-    if (h.curveT <= 0 && this.road.curveAhead(car.s, 40, 110) > 1 / 75 && car.speed > 24) { h.curveT = 14; ui.hint(t('hint.curve'), 2.5); }
+    if (h.curveT <= 0 && this.road.curveAhead(car.s, 40, 110) > 1 / 75 && car.speed > 24) { h.curveT = 14; if (!h.drift && !input.isTouch) { h.drift = true; ui.hint(t('hint.drift'), 4); } else ui.hint(t('hint.curve'), 2.5); }
   }
 
   // ---------------------------------------------------------- caught

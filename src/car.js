@@ -24,6 +24,16 @@ export class Car {
     this.steerAngle = 0;
     this.yawRate = 0;
     this.s = 0; this.lat = 0; this.index = 0;
+    this.velYaw = 0; this.driftK = 0; this.skid = 0; this.slipAngle = 0;
+
+    // skid marks left on the road while sliding (seen behind you in the mirrors)
+    const markGeo = new THREE.PlaneGeometry(0.24, 0.7).rotateX(-Math.PI / 2);
+    const markMat = new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.6, depthWrite: false,
+      polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
+    this.marks = new THREE.InstancedMesh(markGeo, markMat, 700);
+    this.marks.count = 0; this.marks.frustumCulled = false;
+    this.markNext = 0; this.markLast = new THREE.Vector3(1e9, 0, 0);
+    scene.add(this.marks);
     this.fuel = 100;
     this.offroad = 0;        // 0..1
     this.slip = 0;           // tyre squeal amount
@@ -322,6 +332,8 @@ export class Car {
     this.pos.copy(road.pointAt(s, lat));
     this.yaw = road.headingAt(s);
     this.speed = 0; this.steer = 0; this.steerAngle = 0; this.yawRate = 0;
+    this.velYaw = this.yaw; this.driftK = 0; this.skid = 0; this.slipAngle = 0;
+    this.marks.count = 0; this.markNext = 0;
     this.fuel = 100; this.distance = 0; this.offroad = 0; this.slip = 0; this.bump = 0;
     this.index = Math.floor(s / 2);
     this.engineOn = true;
@@ -339,7 +351,7 @@ export class Car {
     const v = this.speed;
     const av = Math.abs(v);
     // keyboard steering is all-or-nothing, so wind it in gently at speed (prevents twitchy, jittery straights)
-    this.steer = damp(this.steer, input.steer, input.steer === 0 ? 6 : lerp(4.5, 3.2, clamp(av / 30, 0, 1)), dt);
+    this.steer = damp(this.steer, input.steer, input.steer === 0 ? 6 : lerp(lerp(4.5, 3.2, clamp(av / 30, 0, 1)), 7, this.driftK), dt);
     const maxSteer = lerp(0.55, 0.07, clamp(av / 34, 0, 1));
     this.steerAngle = -this.steer * maxSteer;   // positive steer = right = negative yaw
 
@@ -365,20 +377,38 @@ export class Car {
     this.speed = clamp(this.speed, -7, MAX_SPEED);
     if (Math.abs(this.speed) < 0.05 && throttle === 0) this.speed = 0;
 
-    // lateral: kinematic bicycle with a grip limit
-    const want = (this.speed * Math.tan(this.steerAngle)) / WHEELBASE;
+    // lateral: kinematic bicycle with a grip limit, plus a handbrake drift.
+    // The body (yaw) and the direction of travel (velYaw) are separate: with grip the travel
+    // direction snaps to the body; in a drift the tail steps out and the car slides.
+    const wantDrift = !!input.drift && av > 9 && !scripted;
+    this.driftK = damp(this.driftK, wantDrift ? 1 : 0, wantDrift ? 5 : 2.5, dt);
+    const dk = this.driftK;
+    const want = (this.speed * Math.tan(this.steerAngle)) / WHEELBASE * (1 + 0.9 * dk);
     const grip = 10.5 - off * 4;
-    const maxRate = av > 1 ? grip / av : 99;
+    const maxRate = av > 1 ? (grip / av) * (1 + 1.3 * dk) : 99;
     let rate = clamp(want, -maxRate, maxRate);
     const over = Math.abs(want) - maxRate;
-    this.slip = damp(this.slip, over > 0 ? clamp(over / maxRate, 0, 1) * clamp(av / 15, 0, 1) : 0, 8, dt);
+    this.slip = damp(this.slip, over > 0 ? clamp(over / maxRate, 0, 1) * clamp(av / 15, 0, 1) * (1 - dk) : 0, 8, dt);
     if (this.slip > 0.05) this.speed -= Math.sign(this.speed) * this.slip * 5 * dt;
-    this.yawRate = damp(this.yawRate, rate, 7, dt);
+    this.yawRate = damp(this.yawRate, rate, lerp(7, 6.5, dk), dt);
     this.yaw += this.yawRate * dt;
-    this.latAccel = this.yawRate * this.speed;
 
-    this.pos.x += Math.sin(this.yaw) * this.speed * dt;
-    this.pos.z += Math.cos(this.yaw) * this.speed * dt;
+    // travel direction follows the body: fast with grip, lazily while sliding, and never
+    // turning harder than the tyres allow (a drift corners ~35% harder than grip, at a cost)
+    let sa = this.yaw - this.velYaw; sa = Math.atan2(Math.sin(sa), Math.cos(sa));
+    const pathMax = av > 1 ? (grip * (1 + 0.35 * dk)) / av : 99;
+    const follow = clamp(sa * lerp(9, 2.2, dk), -pathMax, pathMax);
+    this.velYaw += (this.speed >= 0 ? follow : sa * 9) * dt;
+    sa = this.yaw - this.velYaw; sa = Math.atan2(Math.sin(sa), Math.cos(sa));
+    if (Math.abs(sa) > 0.9) { this.velYaw = this.yaw - Math.sign(sa) * 0.9; sa = Math.sign(sa) * 0.9; } // no spin-outs
+    this.slipAngle = sa;
+    this.skid = clamp(Math.abs(sa) * 3, 0, 1) * clamp(av / 12, 0, 1);
+    // sliding scrubs speed (and the throttle holds it in the slide)
+    this.speed -= Math.sign(this.speed) * Math.max(0, Math.abs(Math.sin(sa)) - 0.05) * (7 - throttle * 2.5) * dt;
+    this.latAccel = follow * this.speed;
+
+    this.pos.x += Math.sin(this.velYaw) * this.speed * dt;
+    this.pos.z += Math.cos(this.velYaw) * this.speed * dt;
 
     // road coordinates
     const p = road.project(this.pos.x, this.pos.z, this.index);
@@ -396,6 +426,7 @@ export class Car {
       // turn the car back toward the road heading
       const h = road.headingAt(this.s);
       this.yaw = lerp(this.yaw, h, 0.6);
+      this.velYaw = this.yaw; this.driftK = 0;
       this.yawRate = 0;
       if (impact > 4) {
         this.speed *= 0.25;
@@ -426,6 +457,8 @@ export class Car {
     const frac = clamp((av - lo) / (hi - lo), 0, 1);
     const targetRpm = this.engineOn && this.fuel > 0 ? 850 + frac * 4800 + throttle * 600 + (gear === 1 ? 0 : 700) : 0;
     this.rpm = damp(this.rpm, this.shiftTimer > 0 ? targetRpm * 0.7 : targetRpm, 10, dt);
+
+    this._skidMarks();
 
     // shake
     this.bump = off * clamp(av / 8, 0, 1) + this.slip * 0.4;
@@ -459,6 +492,22 @@ export class Car {
     this._apply();
   }
 
+  _skidMarks() {
+    if (this.skid < 0.3 && this.slip < 0.35) { this.markLast.set(1e9, 0, 0); return; }
+    if (this.markLast.distanceToSquared(this.pos) < 0.36) return;
+    this.markLast.copy(this.pos);
+    const m = new THREE.Matrix4(), q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), this.velYaw);
+    for (const x of [-0.78, 0.78]) {
+      const p = new THREE.Vector3(x, 0.03, -1.3).applyAxisAngle(new THREE.Vector3(0, 1, 0), this.yaw).add(this.pos);
+      p.y = 0.03;
+      m.compose(p, q, new THREE.Vector3(1, 1, 1));
+      this.marks.setMatrixAt(this.markNext, m);
+      this.markNext = (this.markNext + 1) % 700;
+      this.marks.count = Math.max(this.marks.count, this.markNext === 0 ? 700 : this.markNext);
+    }
+    this.marks.instanceMatrix.needsUpdate = true;
+  }
+
   _apply() {
     this.group.position.copy(this.pos);
     this.group.rotation.set(0, this.yaw, 0);
@@ -478,6 +527,7 @@ export class Car {
 
   dispose() {
     this.scene.remove(this.group);
+    this.scene.remove(this.marks); this.marks.geometry.dispose(); this.marks.material.dispose(); this.marks.dispose();
     this.group.traverse((o) => { if (o.geometry) o.geometry.dispose(); });
     for (const m of Object.values(this.M)) m.dispose();
     this.clusterTex.dispose();
