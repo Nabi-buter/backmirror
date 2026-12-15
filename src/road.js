@@ -412,16 +412,22 @@ export class Road {
       else this._addRocks(ch, s, lane, rng);
     }
 
-    // fuel
-    const pFuel = this.endless ? 0.3 : 0.27;
-    if (s0 >= this.start + 120 && rng() < pFuel) {
-      for (let tries = 0; tries < 4; tries++) {
-        const s = s0 + 8 + rng() * (CHUNK_LEN - 16);
-        if (!free(s) || !beforeGoal(s)) continue;
-        reserved.push(s);
-        this._addCan(ch, s, (rng() < 0.5 ? -1 : 1) * (1.2 + rng() * 1.6));
-        break;
+    // fuel: spaced out along the road rather than left to chance, so a run never hits a long dry stretch
+    if (this.nextCan === undefined) this.nextCan = this.start + 260;
+    while (this.nextCan < s0 + CHUNK_LEN) {
+      let placed = false;
+      if (this.nextCan >= s0 && beforeGoal(this.nextCan)) {
+        for (const off of [0, 14, -14, 28, -28]) {
+          const s = this.nextCan + off;
+          if (s < s0 + 4 || s > s0 + CHUNK_LEN - 4 || !free(s)) continue;
+          reserved.push(s);
+          this._addCan(ch, s, (rng() < 0.5 ? -1 : 1) * (1.2 + rng() * 1.6));
+          placed = true;
+          break;
+        }
       }
+      const spacing = this.endless ? 330 + Math.min(this.nextCan / 40, 220) : 330;
+      this.nextCan += spacing + rng() * 140 + (placed ? 0 : -spacing * 0.6);
     }
 
     // destination
@@ -597,7 +603,7 @@ export class Road {
     for (const ch of this.chunks.values()) {
       for (const p of ch.pickups) {
         if (p.taken) continue;
-        if (Math.abs(p.s - s) < 2.6 && Math.abs(p.lat - lat) < 1.5) {
+        if (Math.abs(p.s - s) < 2.6 && Math.abs(p.lat - lat) < 1.8) {
           p.taken = true;
           p.mesh.visible = false;
           return p;

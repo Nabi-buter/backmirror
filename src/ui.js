@@ -161,6 +161,7 @@ export class UI {
     bindRange('set-master', 'master'); bindRange('set-sfx', 'sfx'); bindRange('set-amb', 'ambience'); bindRange('set-sens', 'sens');
     const bindCheck = (id, key) => $(id).addEventListener('change', (e) => { settings[key] = e.target.checked; saveSettings(); this.emit('settings'); });
     bindCheck('set-invert', 'invert'); bindCheck('set-shake', 'shake'); bindCheck('set-flash', 'reduceFlash'); bindCheck('set-hud', 'hud');
+    $('set-hud').addEventListener('change', () => document.body.classList.toggle('nohud', !settings.hud));
     $('set-quality').addEventListener('change', (e) => { settings.quality = e.target.value; saveSettings(); this.emit('settings'); });
     $('set-lang').addEventListener('change', (e) => { settings.lang = e.target.value; saveSettings(); setLang(settings.lang); this.emit('settings'); });
   }

@@ -21,6 +21,9 @@ const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPrefere
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.3;
 const BOT = new URLSearchParams(location.search).has('bot'); // self-driving player for balance testing
+const QS = new URLSearchParams(location.search);
+const TURBO = BOT ? Math.max(1, parseInt(QS.get('turbo')) || 1) : 1; // bot runs: simulation steps per rendered frame
+const SEED = QS.has('seed') ? parseInt(QS.get('seed')) : null;  // reproducible roads for tests
 const FIXED_DT = parseFloat(new URLSearchParams(location.search).get('fixeddt')) || (new URLSearchParams(location.search).has('fixeddt') ? 1 / 60 : 0); // deterministic stepping for automated tests
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -135,17 +138,22 @@ class Game {
     this.applySettings();
   }
 
-  applyQuality() {
+  // Resolution changes apply at once; shadows, mirrors, rain and trees are baked into the
+  // world, so those follow when the next world is built (next run or back at the menu).
+  applyQuality(rebuild = true) {
     this.q = QUALITY[settings.quality] || QUALITY.medium;
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2) * this.q.pixelRatio);
-    renderer.shadowMap.enabled = this.q.shadows;
+    if (rebuild) renderer.shadowMap.enabled = this.q.shadows;
   }
 
   applySettings() {
     audio.setVolumes(settings.master, settings.sfx, settings.ambience);
     const prev = this.q;
-    this.applyQuality();
-    if (prev !== this.q) this.resize();
+    this.applyQuality(!this.scene);
+    if (prev !== this.q) {
+      this.resize();
+      if (this.state === 'menu') this.buildWorld('attract');
+    }
     if (this.env) this.env.reduceFlash = settings.reduceFlash;
   }
 
@@ -177,12 +185,15 @@ class Game {
   }
 
   startRun(mode, quick = false) {
+    if (this.starting) return;          // double clicks would build two worlds
+    this.starting = true;
     this.mode = mode;
     audio.resume();
     audio.menuAmbience(false);
     audio.stopDrive(0.2);
     ui.fade(true);
     setTimeout(() => {
+      this.starting = false;
       this.buildWorld(mode);
       this.state = 'intro';
       const lines = t(mode === 'story' ? 'intro.story' : 'intro.endless');
@@ -221,6 +232,7 @@ class Game {
   // ------------------------------------------------------------ world
   disposeWorld() {
     if (!this.scene) return;
+    for (const o of [this.watcher, this.phantom]) o?.traverse((m) => { m.geometry?.dispose(); m.material?.dispose?.(); });
     this.road?.dispose(); this.car?.dispose(); this.monster?.dispose(); this.env?.dispose(); this.mirrors?.dispose();
     this.post?.composer.dispose();
     this.post = null;
@@ -236,7 +248,8 @@ class Game {
     this.env = new Environment(scene, this.q);
     this.env.reduceFlash = settings.reduceFlash;
     this.env.onThunder = (d) => audio.thunder(d);
-    const seed = (Math.random() * 1e9) | 0;
+    const seed = SEED ?? ((Math.random() * 1e9) | 0);
+    this.seed = seed;
     this.road = new Road(scene, tex, { seed, goal: mode === 'story' ? GOAL_S : Infinity, start: START_S, treeDensity: this.q.treeDensity });
     this.car = new Car(scene, tex, this.q);
     this.car.reset(this.road, attract ? 400 : START_S, 2);
@@ -269,11 +282,14 @@ class Game {
     this.monsterLat = 0;
     this.spawnTime = 0;
     this.gap = 999;
+    this.paceV = undefined;
     this.fear = 0;
     this.watching = false;
     this.watchingPrev = false;
     this.unwatched = 0;
+    this.sinceWatch = 0;
     this.surgeT = 0;
+    this.crashGrace = 0;
     this.nextSurge = 45 + Math.random() * 30;
     this.phantomT = 0;
     this.phantomCooldown = 35;
@@ -307,7 +323,7 @@ class Game {
       case 'menu':
         if (inp.pause && ['settings', 'howto', 'credits'].includes(ui.current)) ui.show('menu');
         this.updateAttract(dt); break;
-      case 'playing': this.updatePlaying(dt, inp); break;
+      case 'playing': for (let i = 0; i < TURBO && this.state === 'playing'; i++) this.updatePlaying(dt, inp); break;
       case 'paused':
         if (inp.pause && performance.now() - this.pausedAt > 400) { if (ui.current === 'pause') this.resume(); else ui.show('pause'); }
         return this.render(0);
@@ -329,7 +345,7 @@ class Game {
 
   render(dt) {
     if (!this.scene) { renderer.setRenderTarget(null); renderer.clear(); return; }
-    if (this.q.shadows) { renderer.shadowMap.autoUpdate = false; renderer.shadowMap.needsUpdate = true; }
+    if (renderer.shadowMap.enabled) { renderer.shadowMap.autoUpdate = false; renderer.shadowMap.needsUpdate = true; }
     const u = this.post.u;
     u.fear.value = this.state === 'menu' ? 0.12 : this.fear;
     u.flash.value = this.flash * (settings.reduceFlash ? 0.25 : 1);
@@ -393,21 +409,24 @@ class Game {
     let targetLat = 2;
     let block = null;
     for (const ch of road.chunks.values()) {
-      for (const o of ch.obstacles) if (!o.hit && o.s > car.s - 2 && o.s - car.s < 70 && (!block || o.s < block.s)) block = o;
-      for (const p of ch.pickups) if (!p.taken && p.s > car.s + 5 && p.s - car.s < 60 && car.fuel < 85) targetLat = p.lat;
+      for (const o of ch.obstacles) if (!o.hit && o.s > car.s - 2 && o.s - car.s < 40 + car.speed * 1.8 && (!block || o.s < block.s)) block = o;
+      for (const p of ch.pickups) if (!p.taken && p.s > car.s + 5 && p.s - car.s < 40 + car.speed * 2 && car.fuel < 90) targetLat = p.lat;
     }
     if (block) {
-      const free = [-2, 2].filter((l) => l + 1.1 < block.lat0 || l - 1.1 > block.lat1);
+      const free = [-2.4, 2.4, -3.6, 3.6].filter((l) => l + 1.1 < block.lat0 || l - 1.1 > block.lat1);
       if (free.length) targetLat = free.reduce((a, b) => (Math.abs(a - car.lat) < Math.abs(b - car.lat) ? a : b));
     }
-    const h = road.headingAt(car.s + 4 + car.speed * 0.25);
+    const h = road.headingAt(car.s + 2 + car.speed * 0.08);
     let e = car.yaw - h; e = Math.atan2(Math.sin(e), Math.cos(e));
-    const steer = clamp((targetLat - car.lat) * 0.12 + e * 2.6, -1, 1);
+    const eT = -clamp((targetLat - car.lat) * 0.07, -0.16, 0.16);
+    const maxSteer = lerp(0.55, 0.07, clamp(Math.abs(car.speed) / 34, 0, 1));
+    const ff = -Math.atan(road.curvature(car.s + 3) * 2.6) / maxSteer;   // follow the bend
+    const steer = clamp(ff + (e - eT) * 3.5, -1, 1);
     const k = road.curveAhead(car.s, 5, 60);
     const vmax = Math.min(38, Math.sqrt(10 / Math.max(k, 1e-4)) * 0.95);
     const throttle = car.speed < vmax - 1 ? 1 : 0;
     const brake = car.speed > vmax + 2 ? 1 : 0;
-    const mirror = (this.runTime % 5) < 1.3;
+    const mirror = !QS.has('nomirror') && (this.runTime % 5) < 1.3;
     return { throttle, brake, steer, mirror, sideL: false, sideR: false, horn: false, pause: false, lookDX: 0, lookDY: 0, anyLook: false, skip: false };
   }
 
@@ -423,11 +442,15 @@ class Game {
 
     const events = {
       crash: (k, type) => {
+        if (BOT) (window.__log ||= []).push(['crash', type, Math.round(car.s), +car.lat.toFixed(1), +k.toFixed(2)]);
+        // a crash is punishment enough: the creature closes in, but does not pounce while you recover
+        this.crashGrace = 4 + 2 * k;
+        if (this.surgeT > 0) this.surgeT = 0;
         audio.crash(k);
         this.shake = Math.max(this.shake, k * 1.2);
         this.flash = Math.max(this.flash, 0.15 * k); this.flashColor.setRGB(0.6, 0.1, 0.05);
       },
-      pickup: () => { audio.pickup(); this.flash = 0.12; this.flashColor.setRGB(1, 0.8, 0.4); },
+      pickup: () => { if (BOT) (window.__log ||= []).push(['fuel', Math.round(car.s), Math.round(car.fuel)]); audio.pickup(); this.flash = 0.12; this.flashColor.setRGB(1, 0.8, 0.4); },
       shift: () => audio.shift(),
     };
     const fuelBefore = car.fuel;
@@ -452,20 +475,37 @@ class Game {
     if (this.monsterSpawned) {
       const ts = this.runTime - this.spawnTime;
       const endless = this.mode === 'endless';
-      let vm = 22.5 + (endless ? 16 * clamp(ts / 420, 0, 1) : 9.5 * clamp(ts / 240, 0, 1));
-      // ...and difficulty grows with distance too
-      vm += clamp(car.s / 6000, 0, 1) * 2;
-      if (this.watching) vm *= 0.76;
-      if (this.surgeT > 0) { this.surgeT -= dt; vm = Math.max(vm, car.speed + 9); }
-      if (this.gap > 85) vm = Math.max(vm, car.speed + 5 + (this.gap - 85) * 0.2);
-      if (this.gap < 10 && this.surgeT <= 0) vm = Math.min(vm, car.speed + 3.5); // a breath of mercy when it's on you
+      // The creature hunts at a distance it wants to keep, which shrinks as the night goes on.
+      // Clean driving holds it there, mistakes let it in, and it never drops below a floor pace,
+      // so stopping (a crash, an empty tank) is what really kills you.
+      const prog = endless ? clamp(ts / 500, 0, 1) : clamp((car.s - START_S) / (GOAL_S - START_S - 300), 0, 1);
+      const floor = endless ? 17 + 11 * clamp(ts / 400, 0, 1) : 17 + 6 * clamp(ts / 240, 0, 1);
+      let want = endless ? lerp(75, 22, prog) : lerp(75, 36, prog);
+      want -= clamp(this.unwatched - 3, 0, 12) * 1.5;          // look away and it creeps in
+      this.paceV = damp(this.paceV ?? car.speed, Math.max(0, car.speed), 1.5, dt);
+      let vm = clamp(this.paceV + clamp((this.gap - want) * 0.18, -6, 12), floor, 44);
+      if (this.watching) vm *= 0.82;
+      this.crashGrace = Math.max(0, (this.crashGrace || 0) - dt);
+      if (this.surgeT > 0) {
+        this.surgeT -= dt;
+        vm = Math.max(vm, car.speed + 9);
+        // a lunge ends at striking distance... unless you have stopped watching it altogether
+        if (this.gap < 14 && this.sinceWatch < 20) this.surgeT = 0;
+      }
+      // recovering from a crash: it gains, but at a pace a restarted car can still answer
+      if (this.crashGrace > 0) vm = Math.min(vm, Math.max(car.speed, 8) + (this.gap > 30 ? 10 : 4));
+      if (this.gap < 10 && this.surgeT <= 0 && this.sinceWatch < 20) vm = Math.min(vm, car.speed + 3.5); // a breath of mercy when it's on you
       this.monsterS += vm * dt;
       this.gap = car.s - this.monsterS;
 
       // unwatched -> surge
       this.unwatched = this.watching ? 0 : this.unwatched + dt;
+      // checking the mirrors at all counts here, even when a bend hides it from them
+      const checking = this.watching || this.mirrorFocus || Math.abs(this.look.yaw) > 1.9;
+      if (!checking && this.sinceWatch < 14 && this.sinceWatch + dt >= 14) { ui.hint(t('hint.ignored'), 4); audio.whisper(0); }
+      this.sinceWatch = checking ? 0 : this.sinceWatch + dt;
       this.nextSurge -= dt;
-      if (this.surgeT <= 0 && ((this.unwatched > 9 && this.gap < 95) || this.nextSurge <= 0)) {
+      if (this.surgeT <= 0 && this.crashGrace <= 0 && (this.gap > 22 || this.sinceWatch > 20) && ((this.unwatched > 9 && this.gap < 95) || this.nextSurge <= 0)) {
         this.surgeT = 2.3 + Math.random() * 0.8;
         this.nextSurge = 40 + Math.random() * 35;
         this.unwatched = 4;
@@ -570,13 +610,22 @@ class Game {
     const shakeOn = settings.shake ? 1 : 0.15;
     this.shake = Math.max(0, this.shake - dt * 1.6);
     const tt = this.runTime;
-    const vib = (car.bump * 0.02 + Math.abs(car.speed) * 0.00012 + this.shake * 0.03 + this.fear * 0.002) * shakeOn;
-    const sx = (Math.sin(tt * 47) + Math.sin(tt * 31.3)) * vib;
-    const sy = (Math.sin(tt * 53.1) + Math.sin(tt * 27.7)) * vib;
-    // body roll / pitch from accelerations
-    const roll = clamp(-car.latAccel * 0.004, -0.06, 0.06);
-    this.camera.position.set(sx + roll * 0.4, sy, 0);
-    this.camera.rotation.set(L.pitch + sy * 2, Math.PI + L.yaw + sx * 1.5, roll + sx);
+    const spd = clamp(Math.abs(car.speed) / 38, 0, 1);
+    // smooth road ride: slow, small pitch/heave that grows with speed (no jitter on a straight road)
+    const ride = spd * 0.0025;
+    const heave = (Math.sin(tt * 2.1) * 0.6 + Math.sin(tt * 3.7 + 1.3) * 0.4) * ride;
+    const ridePitch = (Math.sin(tt * 1.7 + 0.4) * 0.6 + Math.sin(tt * 2.9) * 0.4) * ride * 0.8;
+    // hard vibration only from real events: off-road, skids, crashes, the creature close behind
+    const vib = (car.bump * 0.012 + this.shake * 0.02 + Math.max(0, this.fear - 0.5) * 0.004) * shakeOn;
+    const sx = (Math.sin(tt * 37) + Math.sin(tt * 23.3)) * 0.5 * vib;
+    const sy = (Math.sin(tt * 41.1) + Math.sin(tt * 19.7)) * 0.5 * vib;
+    // body roll from cornering, smoothed
+    this.roll = damp(this.roll || 0, clamp(-car.latAccel * 0.0025, -0.04, 0.04), 5, dt);
+    const roll = this.roll * (settings.shake ? 1 : 0.4);
+    // the driver's eyes lead into a bend a little
+    this.headYaw = damp(this.headYaw || 0, this.mirrorFocus ? 0 : clamp(car.yawRate * 0.12, -0.07, 0.07), 3, dt);
+    this.camera.position.set(sx + roll * 0.4, sy + heave * shakeOn, 0);
+    this.camera.rotation.set(L.pitch + (sy * 0.8 + ridePitch) * shakeOn, Math.PI + L.yaw + this.headYaw + sx * 0.5, roll + sx * 0.5);
     // glancing at a mirror narrows the view a little, like focusing on it
     const targetFov = this.mirrorFocus ? 40 : 60 + clamp(car.speed / 38, 0, 1) * 8 + (this.surgeT > 0 ? 4 : 0);
     this.fov = damp(this.fov, targetFov, this.mirrorFocus ? 9 : 4, dt);

@@ -338,8 +338,9 @@ export class Car {
     // steering: slower at speed, smoothed
     const v = this.speed;
     const av = Math.abs(v);
-    this.steer = damp(this.steer, input.steer, input.steer === 0 ? 7 : 4.5, dt);
-    const maxSteer = lerp(0.55, 0.075, clamp(av / 34, 0, 1));
+    // keyboard steering is all-or-nothing, so wind it in gently at speed (prevents twitchy, jittery straights)
+    this.steer = damp(this.steer, input.steer, input.steer === 0 ? 6 : lerp(4.5, 3.2, clamp(av / 30, 0, 1)), dt);
+    const maxSteer = lerp(0.55, 0.07, clamp(av / 34, 0, 1));
     this.steerAngle = -this.steer * maxSteer;   // positive steer = right = negative yaw
 
     // longitudinal
@@ -372,7 +373,7 @@ export class Car {
     const over = Math.abs(want) - maxRate;
     this.slip = damp(this.slip, over > 0 ? clamp(over / maxRate, 0, 1) * clamp(av / 15, 0, 1) : 0, 8, dt);
     if (this.slip > 0.05) this.speed -= Math.sign(this.speed) * this.slip * 5 * dt;
-    this.yawRate = damp(this.yawRate, rate, 9, dt);
+    this.yawRate = damp(this.yawRate, rate, 7, dt);
     this.yaw += this.yawRate * dt;
     this.latAccel = this.yawRate * this.speed;
 
@@ -411,10 +412,10 @@ export class Car {
       events.crash?.(clamp(impact / 28, 0.3, 1), hit.type);
     }
     const pick = road.pickup(this.s, this.lat);
-    if (pick) { this.fuel = Math.min(100, this.fuel + 34); events.pickup?.(); }
+    if (pick) { this.fuel = Math.min(100, this.fuel + 38); events.pickup?.(); }
 
     // fuel
-    if (this.engineOn && !scripted) this.fuel = Math.max(0, this.fuel - (0.22 + throttle * 1.45) * dt);
+    if (this.engineOn && !scripted) this.fuel = Math.max(0, this.fuel - (0.16 + throttle * 0.95) * dt);
 
     // engine rpm with simple gearbox
     let gear = 1;
