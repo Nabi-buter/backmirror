@@ -1,0 +1,181 @@
+import { settings, saveSettings, records } from './settings.js';
+import { setLang, t, getLang } from './i18n.js';
+
+const $ = (id) => document.getElementById(id);
+
+export class UI {
+  constructor(audio) {
+    this.audio = audio;
+    this.current = 'boot';
+    this.returnTo = 'menu';
+    this.hintTimer = 0;
+    this.subTimer = 0;
+    this.handlers = {};
+    setLang(settings.lang);
+    document.body.classList.toggle('nohud', !settings.hud);
+
+    // hover / click sounds for every button
+    document.querySelectorAll('.btn').forEach((b) => {
+      b.addEventListener('mouseenter', () => this.audio.ui('hover'));
+      b.addEventListener('click', () => this.audio.ui('click'));
+    });
+    document.querySelectorAll('[data-lang]').forEach((b) => b.addEventListener('click', () => {
+      settings.lang = b.dataset.lang; saveSettings(); setLang(settings.lang); this._syncSettings();
+    }));
+    document.querySelectorAll('[data-back]').forEach((b) => b.addEventListener('click', () => this.show(this.returnTo)));
+
+    this._bindSettings();
+  }
+
+  on(name, fn) { this.handlers[name] = fn; }
+  emit(name, ...a) { this.handlers[name]?.(...a); }
+
+  bindButtons() {
+    const map = {
+      'btn-boot': 'boot', 'btn-story': 'story', 'btn-endless': 'endless',
+      'btn-resume': 'resume', 'btn-restart': 'restart', 'btn-quit': 'quit',
+      'btn-retry': 'retry', 'btn-over-menu': 'quit', 'btn-win-menu': 'quit', 'btn-win-endless': 'endless',
+      't-pause': 'pauseTouch',
+    };
+    for (const [id, ev] of Object.entries(map)) $(id)?.addEventListener('click', () => this.emit(ev));
+    $('btn-settings').addEventListener('click', () => { this.returnTo = 'menu'; this.show('settings'); });
+    $('btn-howto').addEventListener('click', () => { this.returnTo = 'menu'; this.show('howto'); });
+    $('btn-credits').addEventListener('click', () => { this.returnTo = 'menu'; this.show('credits'); });
+    $('btn-pause-settings').addEventListener('click', () => { this.returnTo = 'pause'; this.show('settings'); });
+    $('btn-pause-howto').addEventListener('click', () => { this.returnTo = 'pause'; this.show('howto'); });
+  }
+
+  show(name) {
+    const ids = { boot: 'screen-boot', menu: 'screen-menu', settings: 'screen-settings', howto: 'screen-howto', credits: 'screen-credits',
+      intro: 'screen-intro', hud: 'hud', pause: 'screen-pause', over: 'screen-over', win: 'screen-win', none: null };
+    document.querySelectorAll('.screen').forEach((s) => s.classList.remove('active'));
+    if (ids[name]) $(ids[name]).classList.add('active');
+    this.current = name;
+    $('touch').classList.toggle('visible', name === 'hud');
+    if (name === 'menu') this.renderRecords();
+    if (name === 'settings') this._syncSettings();
+    const first = ids[name] && $(ids[name]).querySelector('.btn');
+    if (first && name !== 'hud' && !('ontouchstart' in window)) setTimeout(() => first.focus({ preventScroll: true }), 50);
+  }
+
+  fade(on) { $('fade').classList.toggle('on', on); }
+
+  renderRecords() {
+    const lines = [];
+    if (records.storyCleared) lines.push(`✦ ${t('menu.storyCleared')} — ${fmtTime(records.storyBestTime)}`);
+    else if (records.storyBest > 0) lines.push(`${t('menu.storyBest')}: ${(records.storyBest / 1000).toFixed(2)} km`);
+    if (records.endlessBest > 0) lines.push(`${t('menu.bestEndless')}: ${(records.endlessBest / 1000).toFixed(2)} km`);
+    $('records').innerHTML = lines.join('<br>');
+  }
+
+  // --------------------------------------------------------------- intro
+  playIntro(lines, onDone) {
+    const box = $('intro-text');
+    box.innerHTML = '';
+    const els = lines.map((l) => {
+      const d = document.createElement('span');
+      d.className = 'line' + (l.startsWith('!') ? ' red' : '');
+      d.textContent = l.replace(/^!/, '');
+      box.appendChild(d);
+      return d;
+    });
+    this.show('intro');
+    let i = 0;
+    this._introDone = () => {
+      if (!this._introDone) return;
+      this._introDone = null;
+      clearInterval(this._introTimer);
+      onDone();
+    };
+    const step = () => {
+      if (i < els.length) { els[i++].classList.add('show'); }
+      else this._introDone?.();
+    };
+    step();
+    this._introTimer = setInterval(step, 2100);
+    $('screen-intro').onclick = () => this._introDone?.();
+  }
+  skipIntro() { this._introDone?.(); }
+
+  // ----------------------------------------------------------------- HUD
+  hud(data) {
+    $('hud-dest').textContent = data.endless ? t('hud.endless') : t('hud.dest');
+    $('hud-dist').textContent = data.endless ? `${(data.dist / 1000).toFixed(2)} km` : `${Math.max(0, data.remain / 1000).toFixed(2)} km`;
+    $('fuel-fill').style.width = `${Math.max(0, data.fuel)}%`;
+    $('fuel-fill').parentElement.parentElement.classList.toggle('low', data.fuel < 20);
+    const eye = $('hud-eye');
+    eye.classList.toggle('on', data.watching || data.unwatched > 5);
+    eye.classList.toggle('warn', !data.watching && data.unwatched > 5);
+  }
+
+  hint(text, dur = 4) {
+    const el = $('hud-hint');
+    el.textContent = text;
+    el.classList.add('show');
+    this.hintTimer = dur;
+  }
+
+  sub(text, dur = 3) {
+    const el = $('hud-sub');
+    el.textContent = text;
+    el.classList.add('show');
+    this.subTimer = dur;
+  }
+
+  tick(dt) {
+    if (this.hintTimer > 0) { this.hintTimer -= dt; if (this.hintTimer <= 0) $('hud-hint').classList.remove('show'); }
+    if (this.subTimer > 0) { this.subTimer -= dt; if (this.subTimer <= 0) $('hud-sub').classList.remove('show'); }
+  }
+
+  clearHud() {
+    this.hintTimer = this.subTimer = 0;
+    $('hud-hint').classList.remove('show');
+    $('hud-sub').classList.remove('show');
+  }
+
+  // ----------------------------------------------------------- end screens
+  gameOver(stats) {
+    const subs = t('over.subs');
+    $('over-sub').textContent = subs[Math.floor(Math.random() * subs.length)];
+    const rows = [
+      `${t('over.distance')}: ${(stats.dist / 1000).toFixed(2)} km`,
+      `${t('over.time')}: ${fmtTime(stats.time)}`,
+    ];
+    if (!stats.endless) rows.push(`${t('over.remain')}: ${(Math.max(0, stats.remain) / 1000).toFixed(2)} km`);
+    else rows.push(`${t('over.best')}: ${(stats.best / 1000).toFixed(2)} km ${stats.newBest ? `<span class="new">— ${t('over.newbest')}</span>` : ''}`);
+    $('over-stats').innerHTML = rows.join('<br>');
+    this.show('over');
+  }
+
+  win(stats) {
+    $('win-stats').innerHTML = [
+      `${t('over.time')}: ${fmtTime(stats.time)}${stats.newBest ? ` <span class="new">— ${t('over.newbest')}</span>` : ''}`,
+      `${t('over.distance')}: ${(stats.dist / 1000).toFixed(2)} km`,
+    ].join('<br>');
+    this.show('win');
+  }
+
+  // ------------------------------------------------------------ settings
+  _bindSettings() {
+    const bindRange = (id, key) => $(id).addEventListener('input', (e) => { settings[key] = parseFloat(e.target.value); saveSettings(); this.emit('settings'); });
+    bindRange('set-master', 'master'); bindRange('set-sfx', 'sfx'); bindRange('set-amb', 'ambience'); bindRange('set-sens', 'sens');
+    const bindCheck = (id, key) => $(id).addEventListener('change', (e) => { settings[key] = e.target.checked; saveSettings(); this.emit('settings'); });
+    bindCheck('set-invert', 'invert'); bindCheck('set-shake', 'shake'); bindCheck('set-flash', 'reduceFlash'); bindCheck('set-hud', 'hud');
+    $('set-quality').addEventListener('change', (e) => { settings.quality = e.target.value; saveSettings(); this.emit('settings'); });
+    $('set-lang').addEventListener('change', (e) => { settings.lang = e.target.value; saveSettings(); setLang(settings.lang); this.emit('settings'); });
+  }
+
+  _syncSettings() {
+    $('set-master').value = settings.master; $('set-sfx').value = settings.sfx; $('set-amb').value = settings.ambience;
+    $('set-sens').value = settings.sens; $('set-invert').checked = settings.invert; $('set-shake').checked = settings.shake;
+    $('set-flash').checked = settings.reduceFlash; $('set-hud').checked = settings.hud;
+    $('set-quality').value = settings.quality; $('set-lang').value = getLang();
+    document.body.classList.toggle('nohud', !settings.hud);
+  }
+}
+
+export function fmtTime(s) {
+  s = Math.max(0, s || 0);
+  const m = Math.floor(s / 60), r = Math.floor(s % 60);
+  return `${m}:${String(r).padStart(2, '0')}`;
+}

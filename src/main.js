@@ -1,0 +1,771 @@
+import * as THREE from 'three';
+import { makeTextures, clamp, lerp, damp, smoothstep } from './util.js';
+import { settings, records, saveRecords, QUALITY } from './settings.js';
+import { t } from './i18n.js';
+import { Road, DS } from './road.js';
+import { Car, EYE } from './car.js';
+import { Monster, makePhantom } from './monster.js';
+import { Environment } from './env.js';
+import { AudioEngine } from './audio.js';
+import { Input } from './input.js';
+import { Post } from './post.js';
+import { UI } from './ui.js';
+
+const STORY_GOAL = 6000;
+const START_S = 160;              // start a little way in so the road also exists behind the car
+const GOAL_S = START_S + STORY_GOAL;
+const CATCH_GAP = 3.2;
+
+const canvas = document.getElementById('game');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.3;
+const FIXED_DT = parseFloat(new URLSearchParams(location.search).get('fixeddt')) || (new URLSearchParams(location.search).has('fixeddt') ? 1 / 60 : 0); // deterministic stepping for automated tests
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+if ('ontouchstart' in window || navigator.maxTouchPoints > 0) {
+  if (matchMedia('(pointer: coarse)').matches) document.body.classList.add('touch-on');
+}
+
+const tex = makeTextures();
+const audio = new AudioEngine();
+const input = new Input(canvas);
+const ui = new UI(audio);
+
+const _v = new THREE.Vector3();
+const _v2 = new THREE.Vector3();
+const _fwd = new THREE.Vector3();
+const _q = new THREE.Quaternion();
+const _frustum = new THREE.Frustum();
+const _pm = new THREE.Matrix4();
+
+// ------------------------------------------------------------------ mirrors
+class Mirrors {
+  constructor(car, quality) {
+    const r = quality.mirrorRes;
+    const opts = { samples: quality.pixelRatio > 1 ? 4 : 0, type: THREE.HalfFloatType };
+    this.rearRT = new THREE.WebGLRenderTarget(Math.round(1024 * r), Math.round(310 * r), opts);
+    this.rearCam = new THREE.PerspectiveCamera(10, 1024 / 310, 0.05, 260);
+    this.rearCam.position.set(0, 1.36, 0.46);
+    this.rearCam.rotation.set(-0.025, 0, 0);
+    this.rearCam.layers.enable(1);
+    car.group.add(this.rearCam);
+    this.cams = [this.rearCam];
+    this.side = quality.sideMirrors;
+    if (this.side) {
+      const so = { samples: 0, type: THREE.HalfFloatType };
+      this.lRT = new THREE.WebGLRenderTarget(Math.round(360 * r), Math.round(252 * r), so);
+      this.rRT = new THREE.WebGLRenderTarget(Math.round(360 * r), Math.round(252 * r), so);
+      this.lCam = new THREE.PerspectiveCamera(15, 0.2 / 0.14, 0.1, 200);
+      this.rCam = new THREE.PerspectiveCamera(15, 0.2 / 0.14, 0.1, 200);
+      this.lCam.position.set(1.02, 1.0, 0.6); this.lCam.rotation.set(-0.03, -0.1, 0);
+      this.rCam.position.set(-1.02, 1.0, 0.6); this.rCam.rotation.set(-0.03, 0.1, 0);
+      car.group.add(this.lCam, this.rCam);
+      this.cams.push(this.lCam, this.rCam);
+    }
+    car.setMirrorTextures(this.rearRT.texture, this.side ? this.lRT.texture : null, this.side ? this.rRT.texture : null);
+    this.car = car;
+    this.frame = 0;
+  }
+
+  render(renderer, scene) {
+    const car = this.car;
+    const glass = [car.rearMirror.glass, car.sideMirrorL.glass, car.sideMirrorR.glass];
+    glass.forEach((g) => (g.visible = false));
+    const ws = car.windshield.visible; car.windshield.visible = false;
+    renderer.setRenderTarget(this.rearRT);
+    renderer.render(scene, this.rearCam);
+    if (this.side) {
+      // alternate side mirrors each frame to save fill rate
+      if (this.frame % 2 === 0) { renderer.setRenderTarget(this.lRT); renderer.render(scene, this.lCam); }
+      else { renderer.setRenderTarget(this.rRT); renderer.render(scene, this.rCam); }
+    }
+    renderer.setRenderTarget(null);
+    glass.forEach((g) => (g.visible = true));
+    car.windshield.visible = ws;
+    this.frame++;
+  }
+
+  sees(cam, p) {
+    cam.updateMatrixWorld();
+    _pm.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
+    _frustum.setFromProjectionMatrix(_pm);
+    return _frustum.containsPoint(p);
+  }
+
+  dispose() {
+    this.rearRT.dispose(); this.lRT?.dispose(); this.rRT?.dispose();
+  }
+}
+
+// --------------------------------------------------------------------- game
+class Game {
+  constructor() {
+    this.state = 'boot';
+    this.scene = null;
+    this.camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.03, 400);
+    this.camera.rotation.order = 'YXZ';
+    this.post = null;
+    this.last = performance.now();
+    this.look = { yaw: 0, pitch: 0, freeYaw: 0, freePitch: 0, idle: 0 };
+    this.shake = 0;
+    this.fov = 60;
+    this.applyQuality();
+    window.addEventListener('resize', () => this.resize());
+    this.resize();
+    renderer.setAnimationLoop(() => this.frame());
+
+    input.onUnlock = () => { if (this.state === 'playing') this.pause(); };
+    canvas.addEventListener('click', () => { if (this.state === 'playing' && !input.locked) input.lock(); });
+    document.addEventListener('visibilitychange', () => { if (document.hidden && this.state === 'playing') this.pause(); });
+
+    ui.bindButtons();
+    ui.on('boot', () => this.boot());
+    ui.on('story', () => this.startRun('story'));
+    ui.on('endless', () => this.startRun('endless'));
+    ui.on('resume', () => this.resume());
+    ui.on('restart', () => this.startRun(this.mode, true));
+    ui.on('retry', () => this.startRun(this.mode, true));
+    ui.on('quit', () => this.toMenu());
+    ui.on('pauseTouch', () => { if (this.state === 'playing') this.pause(); });
+    ui.on('settings', () => this.applySettings());
+    this.applySettings();
+  }
+
+  applyQuality() {
+    this.q = QUALITY[settings.quality] || QUALITY.medium;
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2) * this.q.pixelRatio);
+    renderer.shadowMap.enabled = this.q.shadows;
+  }
+
+  applySettings() {
+    audio.setVolumes(settings.master, settings.sfx, settings.ambience);
+    const prev = this.q;
+    this.applyQuality();
+    if (prev !== this.q) this.resize();
+    if (this.env) this.env.reduceFlash = settings.reduceFlash;
+  }
+
+  resize() {
+    const w = innerWidth, h = innerHeight;
+    renderer.setSize(w, h, false);
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    this.post?.setSize(w, h, renderer.getPixelRatio());
+  }
+
+  // -------------------------------------------------------------- flow
+  boot() {
+    audio.init();
+    audio.setVolumes(settings.master, settings.sfx, settings.ambience);
+    this.toMenu();
+  }
+
+  toMenu() {
+    input.unlock();
+    audio.resume();
+    audio.stopDrive(0.5);
+    ui.clearHud();
+    this.buildWorld('attract');
+    this.state = 'menu';
+    ui.show('menu');
+    ui.fade(false);
+    audio.menuAmbience(true);
+  }
+
+  startRun(mode, quick = false) {
+    this.mode = mode;
+    audio.resume();
+    audio.menuAmbience(false);
+    audio.stopDrive(0.2);
+    ui.fade(true);
+    setTimeout(() => {
+      this.buildWorld(mode);
+      this.state = 'intro';
+      const lines = t(mode === 'story' ? 'intro.story' : 'intro.endless');
+      const go = () => {
+        ui.show('hud');
+        ui.fade(false);
+        this.state = 'playing';
+        input.lock();
+        audio.engineStart();
+        setTimeout(() => { if (this.state === 'playing' || this.state === 'paused') audio.startDrive(); }, 500);
+        ui.hint(t('hint.start'), 5);
+        setTimeout(() => { if (this.state === 'playing' && !input.locked && !input.isTouch) ui.hint(t('hint.click'), 4); }, 5500);
+      };
+      if (quick) go();
+      else { ui.fade(false); ui.playIntro(lines, go); }
+    }, 700);
+  }
+
+  pause() {
+    if (this.state !== 'playing') return;
+    this.state = 'paused';
+    this.pausedAt = performance.now();
+    input.unlock();
+    audio.suspend();
+    ui.show('pause');
+  }
+
+  resume() {
+    if (this.state !== 'paused') return;
+    audio.resume();
+    this.state = 'playing';
+    ui.show('hud');
+    input.lock();
+  }
+
+  // ------------------------------------------------------------ world
+  disposeWorld() {
+    if (!this.scene) return;
+    this.road?.dispose(); this.car?.dispose(); this.monster?.dispose(); this.env?.dispose(); this.mirrors?.dispose();
+    this.post?.composer.dispose();
+    this.post = null;
+    this.road = this.car = this.monster = this.env = this.mirrors = null;
+    this.scene = null;
+  }
+
+  buildWorld(mode) {
+    this.disposeWorld();
+    this.applyQuality();
+    const scene = this.scene = new THREE.Scene();
+    const attract = mode === 'attract';
+    this.env = new Environment(scene, this.q);
+    this.env.reduceFlash = settings.reduceFlash;
+    this.env.onThunder = (d) => audio.thunder(d);
+    const seed = (Math.random() * 1e9) | 0;
+    this.road = new Road(scene, tex, { seed, goal: mode === 'story' ? GOAL_S : Infinity, start: START_S, treeDensity: this.q.treeDensity });
+    this.car = new Car(scene, tex, this.q);
+    this.car.reset(this.road, attract ? 400 : START_S, 2);
+    this.car.speed = attract ? 15 : 0;
+    this.car.eye.add(this.camera);
+    this.camera.position.set(0, 0, 0);
+    this.camera.rotation.set(0, Math.PI, 0);
+    this.monster = new Monster(scene, tex);
+    this.monster.setShadows(this.q.shadows);
+    this.monster.onStep = (p) => {
+      if (!this.car) return;
+      const d = p.distanceTo(this.car.pos);
+      _v.copy(p).sub(this.car.pos);
+      const right = -Math.cos(this.car.yaw) * _v.x + Math.sin(this.car.yaw) * _v.z;
+      audio.step(clamp(1 - d / 70, 0, 1) * 0.8, clamp(-right / 10, -1, 1));
+    };
+    this.mirrors = new Mirrors(this.car, this.q);
+    this.phantom = makePhantom();
+    this.car.group.add(this.phantom);
+    this.watcher = makeWatcher();
+    scene.add(this.watcher);
+
+    this.post = new Post(renderer, scene, this.camera);
+    this.post.setSize(innerWidth, innerHeight, renderer.getPixelRatio());
+
+    // run state
+    this.runTime = 0;
+    this.monsterS = attract ? 400 - 32 : -1e9;
+    this.monsterSpawned = attract;
+    this.monsterLat = 0;
+    this.spawnTime = 0;
+    this.gap = 999;
+    this.fear = 0;
+    this.watching = false;
+    this.watchingPrev = false;
+    this.unwatched = 0;
+    this.surgeT = 0;
+    this.nextSurge = 45 + Math.random() * 30;
+    this.phantomT = 0;
+    this.phantomCooldown = 35;
+    this.watcherCooldown = 60 + Math.random() * 60;
+    this.watcherActive = false;
+    this.flickerT = 0;
+    this.caughtT = 0;
+    this.winT = 0;
+    this.flash = 0; this.flashColor = new THREE.Color(1, 1, 1);
+    this.blackout = 0; this.glitch = 0;
+    this.hints = { mirror: false, watch: false, fuel: false, low: false, offT: 0, curveT: 0, spawned: false, nofuel: false };
+    this.look = { yaw: 0, pitch: 0, freeYaw: 0, freePitch: 0, idle: 0 };
+    this.shake = 0;
+    this.attackPos = new THREE.Vector3();
+    this.monster.setVisible(attract);
+    if (attract) this.monster.place(this.road.pointAt(this.monsterS, 0), this.road.headingAt(this.monsterS));
+  }
+
+  // ---------------------------------------------------------- per frame
+  frame() {
+    const now = performance.now();
+    const dt = FIXED_DT || Math.min((now - this.last) / 1000, 1 / 20);
+    this.last = now;
+    if (window.__hold) { this.render(0); return; } // test hook: freeze simulation, keep rendering
+    const inp = input.read();
+    ui.tick(dt);
+
+    switch (this.state) {
+      case 'boot': if (inp.skip) ui.emit('boot'); break;
+      case 'intro': if (inp.skip) ui.skipIntro(); this.updateAttract(dt, true); break;
+      case 'menu': this.updateAttract(dt); break;
+      case 'playing': this.updatePlaying(dt, inp); break;
+      case 'paused':
+        if (inp.pause && performance.now() - this.pausedAt > 400) this.resume();
+        return this.render(0);
+      case 'caught': this.updateCaught(dt); break;
+      case 'won': this.updateWon(dt, inp); break;
+      case 'over': case 'winscreen': this.updateAttract(dt, true); break;
+      default: break;
+    }
+    audio.update({
+      dt,
+      rpm: this.car?.rpm ?? 0, throttle: this.car?.throttle ?? 0, speed: this.car?.speed ?? 0,
+      offroad: this.car?.offroad ?? 0, slip: this.car?.slip ?? 0,
+      fear: this.state === 'playing' ? this.fear : 0,
+      closeness: this.state === 'playing' ? clamp(1 - (this.gap - 3) / 40, 0, 1) : 0,
+      pan: 0, horn: this.state === 'playing' && inp.horn,
+    });
+    this.render(dt);
+  }
+
+  render(dt) {
+    if (!this.scene) { renderer.setRenderTarget(null); renderer.clear(); return; }
+    if (this.q.shadows) { renderer.shadowMap.autoUpdate = false; renderer.shadowMap.needsUpdate = true; }
+    const u = this.post.u;
+    u.fear.value = this.state === 'menu' ? 0.12 : this.fear;
+    u.flash.value = this.flash * (settings.reduceFlash ? 0.25 : 1);
+    u.flashColor.value.copy(this.flashColor);
+    u.blackout.value = this.blackout;
+    u.glitch.value = this.glitch;
+    this.mirrors.render(renderer, this.scene);
+    this.post.render(dt);
+  }
+
+  // menu background: the car drives itself, camera outside looking back at it
+  updateAttract(dt, still = false) {
+    if (!this.car || !this.road) return;
+    const car = this.car, road = this.road;
+    if (this.state === 'menu' || still) {
+      // autopilot
+      const h = road.headingAt(car.s + 6);
+      let e = car.yaw - h;
+      e = Math.atan2(Math.sin(e), Math.cos(e));
+      const steer = clamp((2 - car.lat) * 0.25 + e * 3.2, -1, 1);
+      const want = this.state === 'menu' ? 15 : 0;
+      car.update(dt, { throttle: car.speed < want ? 0.6 : 0, brake: car.speed > want + 2 ? 0.5 : 0, steer }, road, {}, false);
+      car.fuel = 100;
+      road.update(car.s, car.pos, dt);
+      if (this.state === 'menu') {
+        this.monsterS += car.speed * dt;
+        this.monsterS = Math.min(this.monsterS, car.s - 21);
+        const mp = road.pointAt(this.monsterS, Math.sin(this.runTime * 0.5) * 1.5);
+        this.monster.update(dt, mp, Math.atan2(car.pos.x - mp.x, car.pos.z - mp.z));
+        this.monster.setVisible(true);
+      }
+      this.runTime += dt;
+      this.env.update(dt, car.pos, _v.set(Math.sin(car.yaw) * car.speed, 0, Math.cos(car.yaw) * car.speed), true);
+    }
+    if (this.state === 'menu') {
+      // cinematic camera ahead of the car looking back
+      const tt = this.runTime;
+      // roadside, between the car and the thing chasing it
+      const camS = this.monsterS + 7.5 + Math.sin(tt * 0.09) * 1.5;
+      const p = road.pointAt(camS, 4.2 + Math.sin(tt * 0.07) * 0.8);
+      p.y = 0.7 + Math.sin(tt * 0.13) * 0.2;
+      if (this.camera.parent !== this.scene) { this.scene.add(this.camera); }
+      this.camera.position.copy(p);
+      _v.copy(car.pos); _v.y = 1.0;
+      _v2.copy(this.monster.root.position); _v2.y = 3.4;
+      _v2.lerp(_v, 0.12);
+      this.camera.lookAt(_v2);
+      this.camera.fov = 55; this.camera.updateProjectionMatrix();
+    } else if (this.camera.parent !== this.car.eye) {
+      this.car.eye.add(this.camera);
+      this.camera.position.set(0, 0, 0);
+      this.camera.rotation.set(0, Math.PI, 0);
+    }
+  }
+
+  // ------------------------------------------------------------ gameplay
+  updatePlaying(dt, inp) {
+    if (inp.pause) { this.pause(); return; }
+    if (this.camera.parent !== this.car.eye) {
+      this.car.eye.add(this.camera);
+      this.camera.position.set(0, 0, 0);
+    }
+    const car = this.car, road = this.road, mon = this.monster;
+    this.runTime += dt;
+
+    const events = {
+      crash: (k, type) => {
+        audio.crash(k);
+        this.shake = Math.max(this.shake, k * 1.2);
+        this.flash = Math.max(this.flash, 0.15 * k); this.flashColor.setRGB(0.6, 0.1, 0.05);
+      },
+      pickup: () => { audio.pickup(); this.flash = 0.12; this.flashColor.setRGB(1, 0.8, 0.4); },
+      shift: () => audio.shift(),
+    };
+    const fuelBefore = car.fuel;
+    car.update(dt, inp, road, events);
+    if (fuelBefore > 0 && car.fuel <= 0) { audio.sputter(); ui.hint(t('hint.nofuel'), 4); }
+    road.update(car.s, car.pos, dt);
+
+    // ---- monster pursuit ----
+    if (!this.monsterSpawned && this.runTime > 7) {
+      this.monsterSpawned = true;
+      this.spawnTime = this.runTime;
+      this.monsterS = car.s - 105;
+      mon.setVisible(true);
+      mon.initialised = false;
+      audio.sting(0.8);
+      ui.sub(t('sub.spawn'), 3.5);
+      setTimeout(() => { if (this.state === 'playing') { ui.hint(t('hint.mirror'), 6); this.hints.mirror = true; } }, 2500);
+    }
+
+    // where is the player looking?
+    this.updateLook(dt, inp);
+    if (this.monsterSpawned) {
+      const ts = this.runTime - this.spawnTime;
+      const endless = this.mode === 'endless';
+      let vm = 22.5 + (endless ? 16 * clamp(ts / 420, 0, 1) : 11.5 * clamp(ts / 210, 0, 1));
+      // ...and difficulty grows with distance too
+      vm += clamp(car.s / 6000, 0, 1) * 2;
+      if (this.watching) vm *= 0.76;
+      if (this.surgeT > 0) { this.surgeT -= dt; vm = Math.max(vm, car.speed + 11); }
+      if (this.gap > 105) vm = Math.max(vm, car.speed + 7);
+      if (this.gap < 10 && this.surgeT <= 0) vm = Math.min(vm, car.speed + 3.5); // a breath of mercy when it's on you
+      this.monsterS += vm * dt;
+      this.gap = car.s - this.monsterS;
+
+      // unwatched -> surge
+      this.unwatched = this.watching ? 0 : this.unwatched + dt;
+      this.nextSurge -= dt;
+      if (this.surgeT <= 0 && ((this.unwatched > 9 && this.gap < 95) || this.nextSurge <= 0)) {
+        this.surgeT = 2.6 + Math.random();
+        this.nextSurge = 40 + Math.random() * 35;
+        this.unwatched = 4;
+        audio.surge();
+        ui.sub(t('sub.surge'), 2.2);
+        this.glitch = 0.6;
+      }
+      if (!this.hints.watch && this.runTime - this.spawnTime > 16) { this.hints.watch = true; ui.hint(t('hint.watch'), 5); }
+
+      // place the creature
+      this.monsterLat = damp(this.monsterLat, Math.sin(this.runTime * 0.37) * 2.2 + Math.sin(this.runTime * 1.1) * 0.6, 2, dt);
+      const mp = road.pointAt(Math.max(0, this.monsterS), this.monsterLat, _v2);
+      const yaw = Math.atan2(car.pos.x - mp.x, car.pos.z - mp.z);
+      const visible = this.gap < 170;
+      mon.setVisible(visible);
+      if (visible) mon.update(dt, mp.clone(), yaw);
+      else mon.initialised = false;
+
+      if (this.gap < CATCH_GAP) { this.beginCaught(); return; }
+      if (this.gap < 18 && Math.random() < dt * 0.4) ui.sub(t('sub.near'), 1.5);
+    }
+
+    // ---- fear & effects ----
+    const fearTarget = this.monsterSpawned ? clamp(1 - (this.gap - 4) / 85, 0, 1) : 0;
+    this.fear = damp(this.fear, fearTarget, 2.5, dt);
+    // headlights flicker when it's near
+    let flick = 1;
+    if (this.monsterSpawned && this.gap < 30) {
+      this.flickerT -= dt;
+      if (this.flickerT < 0) this.flickerT = Math.random() * (this.gap / 10);
+      if (this.flickerT < 0.08) flick = 0.1 + Math.random() * 0.4;
+    }
+    if (car.fuel <= 0) flick *= 0.85;
+    car.headlightFlicker = damp(car.headlightFlicker, flick, 25, dt);
+    car.radio.material.color.setRGB(0.16 * flick, 0.42 * flick, 0.3 * flick);
+
+    this.flash = Math.max(0, this.flash - dt * 2.5);
+    this.glitch = Math.max(0, this.glitch - dt * 1.5, this.fear > 0.85 ? (this.fear - 0.85) * 2 * Math.random() : 0);
+    this.updateScares(dt);
+    this.updateHints(dt);
+
+    // camera feel
+    this.applyCamera(dt);
+    this.env.update(dt, car.pos, _v.set(Math.sin(car.yaw) * car.speed, 0, Math.cos(car.yaw) * car.speed), true);
+
+    ui.hud({
+      endless: this.mode === 'endless', dist: car.distance, remain: GOAL_S - car.s, fuel: car.fuel,
+      watching: this.watching, unwatched: this.monsterSpawned ? this.unwatched : 0,
+    });
+
+    // story goal
+    if (this.mode === 'story' && car.s > GOAL_S - 15) this.beginWin();
+    if (this.mode === 'story' && !this.hints.station && car.s > GOAL_S - 220) { this.hints.station = true; ui.sub(t('sub.station'), 3); }
+  }
+
+  updateLook(dt, inp) {
+    const L = this.look;
+    const car = this.car;
+    if (inp.anyLook) L.idle = 0; else L.idle += dt;
+    L.freeYaw = clamp(L.freeYaw - inp.lookDX, -2.2, 2.2);
+    L.freePitch = clamp(L.freePitch - inp.lookDY, -0.7, 0.55);
+    if (L.idle > 2.5) {
+      L.freeYaw = damp(L.freeYaw, 0, 1.2, dt);
+      L.freePitch = damp(L.freePitch, 0, 1.2, dt);
+    }
+    let ty = L.freeYaw, tp = L.freePitch, rate = 10;
+    const aim = (obj) => {
+      obj.getWorldPosition(_v);
+      car.eye.getWorldPosition(_v2);
+      _v.sub(_v2);
+      // into car-local space
+      _v.applyQuaternion(_q.copy(car.group.quaternion).invert());
+      return [Math.atan2(_v.x, _v.z), Math.atan2(_v.y, Math.hypot(_v.x, _v.z))];
+    };
+    this.mirrorFocus = inp.mirror || inp.sideL || inp.sideR;
+    if (inp.mirror) { [ty, tp] = aim(car.rearMirror.grp); rate = 16; }
+    else if (inp.sideL) { [ty, tp] = aim(car.sideMirrorL.grp); rate = 14; }
+    else if (inp.sideR) { [ty, tp] = aim(car.sideMirrorR.grp); rate = 14; }
+    L.yaw = damp(L.yaw, ty, rate, dt);
+    L.pitch = damp(L.pitch, tp, rate, dt);
+
+    // is the player looking at a mirror that shows the creature?
+    this.camera.getWorldDirection(_fwd);
+    this.watching = false;
+    if (this.monsterSpawned && this.monster.visible && this.gap < 150) {
+      const checks = [[car.rearMirror.grp, this.mirrors.rearCam, 0.2]];
+      if (this.mirrors.side) checks.push([car.sideMirrorL.grp, this.mirrors.lCam, 0.17], [car.sideMirrorR.grp, this.mirrors.rCam, 0.17]);
+      const head = this.monster.headWorld(new THREE.Vector3());
+      const mid = this.monster.root.position.clone(); mid.y = 2;
+      for (const [grp, cam, tol] of checks) {
+        grp.getWorldPosition(_v); this.camera.getWorldPosition(_v2);
+        _v.sub(_v2).normalize();
+        if (_v.dot(_fwd) > Math.cos(tol) && (this.mirrors.sees(cam, head) || this.mirrors.sees(cam, mid))) { this.watching = true; break; }
+      }
+      // looking straight back through the rear window also counts
+      if (!this.watching && Math.abs(L.yaw) > 1.9) this.watching = true;
+    }
+  }
+
+  applyCamera(dt) {
+    const L = this.look, car = this.car;
+    const shakeOn = settings.shake ? 1 : 0.15;
+    this.shake = Math.max(0, this.shake - dt * 1.6);
+    const tt = this.runTime;
+    const vib = (car.bump * 0.02 + Math.abs(car.speed) * 0.00012 + this.shake * 0.03 + this.fear * 0.002) * shakeOn;
+    const sx = (Math.sin(tt * 47) + Math.sin(tt * 31.3)) * vib;
+    const sy = (Math.sin(tt * 53.1) + Math.sin(tt * 27.7)) * vib;
+    // body roll / pitch from accelerations
+    const roll = clamp(-car.latAccel * 0.004, -0.06, 0.06);
+    this.camera.position.set(sx + roll * 0.4, sy, 0);
+    this.camera.rotation.set(L.pitch + sy * 2, Math.PI + L.yaw + sx * 1.5, roll + sx);
+    // glancing at a mirror narrows the view a little, like focusing on it
+    const targetFov = this.mirrorFocus ? 40 : 60 + clamp(car.speed / 38, 0, 1) * 8 + (this.surgeT > 0 ? 4 : 0);
+    this.fov = damp(this.fov, targetFov, this.mirrorFocus ? 9 : 4, dt);
+    this.camera.fov = this.fov;
+    this.camera.updateProjectionMatrix();
+  }
+
+  updateScares(dt) {
+    const car = this.car;
+    // back-seat ghost: appears in the rear-view mirror the moment you look
+    this.phantomCooldown -= dt;
+    const lookingRear = this.look && Math.abs(this.look.yaw + 0.6) < 0.35 && this.look.pitch > 0.1;
+    if (this.phantomT > 0) {
+      this.phantomT -= dt;
+      this.phantom.userData.head.rotation.y = Math.sin(this.runTime * 30) * 0.15;
+      car.dome.intensity = Math.random() < 0.5 ? 0.6 : 0;
+      if (this.phantomT <= 0) { this.phantom.visible = false; car.dome.intensity = 0; this.glitch = 0.5; }
+    } else if (this.monsterSpawned && this.phantomCooldown <= 0 && lookingRear && this.gap > 45 && this.runTime > 30) {
+      if (Math.random() < 0.5) {
+        this.phantom.visible = true;
+        this.phantomT = 0.85;
+        audio.whisper(0.2);
+        audio.sting(0.45);
+        ui.sub(t('sub.backseat'), 2.5);
+        this.phantomCooldown = 70 + Math.random() * 60;
+      } else this.phantomCooldown = 12;
+    }
+
+    // a figure standing by the road ahead that is gone when you get close
+    this.watcherCooldown -= dt;
+    if (!this.watcherActive && this.watcherCooldown <= 0 && this.monsterSpawned && this.gap > 40 && this.road.curveAhead(car.s, 40, 100) < 1 / 200) {
+      this.watcherActive = true;
+      this.watcherS = car.s + 80;
+      const side = Math.random() < 0.5 ? -1 : 1;
+      this.watcher.position.copy(this.road.pointAt(this.watcherS, side * 7.5));
+      this.watcher.lookAt(car.pos.x, 0, car.pos.z);
+      this.watcher.visible = true;
+    }
+    if (this.watcherActive) {
+      if (this.watcherS - car.s < 28) {
+        this.watcher.visible = false;
+        this.watcherActive = false;
+        this.watcherCooldown = 70 + Math.random() * 80;
+        this.glitch = 0.8;
+        audio.whisper(this.watcher.position.x > 0 ? 0.5 : -0.5);
+      }
+    }
+  }
+
+  updateHints(dt) {
+    const car = this.car, h = this.hints;
+    if (!h.fuel && car.s > 150) {
+      for (const ch of this.road.chunks.values()) for (const p of ch.pickups) {
+        if (!p.taken && p.s - car.s > 0 && p.s - car.s < 70 && !h.fuel) { h.fuel = true; ui.hint(t('hint.fuel'), 4); }
+      }
+    }
+    if (car.fuel < 20 && car.fuel > 0 && !h.low) { h.low = true; ui.hint(t('hint.lowfuel'), 4); }
+    if (car.fuel > 30) h.low = false;
+    h.offT = car.offroad > 0.5 ? h.offT + dt : 0;
+    if (h.offT > 1.2) { h.offT = -6; ui.hint(t('hint.offroad'), 2); }
+    h.curveT -= dt;
+    if (h.curveT <= 0 && this.road.curveAhead(car.s, 40, 110) > 1 / 75 && car.speed > 24) { h.curveT = 14; ui.hint(t('hint.curve'), 2.5); }
+  }
+
+  // ---------------------------------------------------------- caught
+  beginCaught() {
+    this.state = 'caught';
+    this.caughtT = 0;
+    this.mirrorFocus = false;
+    this.car.engineOn = false;
+    audio.stopDrive(0.15);
+    audio.sputter();
+    input.unlock();
+    this.attackStage = 0;
+    ui.clearHud();
+    ui.show('none');
+  }
+
+  updateCaught(dt) {
+    const car = this.car, mon = this.monster;
+    this.caughtT += dt;
+    const tt = this.caughtT;
+    car.speed = damp(car.speed, 0, 6, dt);
+    car.update(dt, { throttle: 0, brake: 0, steer: 0 }, this.road, {}, true);
+    this.road.update(car.s, car.pos, dt);
+
+    // camera: snap forward
+    this.look.yaw = damp(this.look.yaw, 0, 12, dt);
+    this.look.pitch = damp(this.look.pitch, 0.04, 12, dt);
+    this.fear = 1;
+
+    if (tt < 0.55) {
+      // lights die
+      car.headlightFlicker = Math.random() < 0.2 ? 0.4 : 0;
+      this.shake = 0.6;
+      if (this.attackStage === 0) { this.attackStage = 1; audio.sting(1); }
+    } else {
+      if (this.attackStage === 1) {
+        // it is in front of the car now
+        this.attackStage = 2;
+        mon.setVisible(true);
+        car.group.updateMatrixWorld(true);
+        this.attackPos.copy(car.group.localToWorld(new THREE.Vector3(0, 0, 4.2)));
+        mon.place(this.attackPos.clone(), car.yaw + Math.PI);
+        mon.beginAttack(car);
+        mon.attackY = 0.5;
+        mon.updateAttackAnchors();
+        this.flash = 0.5; this.flashColor.setRGB(1, 1, 1);
+        audio.crash(1);
+      }
+      car.headlightFlicker = tt < 1.0 ? (Math.random() < 0.7 ? 1 : 0.2) : 1;
+      car.dome.intensity = 0.4;
+      car.faceLight.intensity = (tt < 1.0 ? (Math.random() < 0.6 ? 14 : 0) : 14) * (0.85 + Math.random() * 0.3);
+      // head target: in front of the eye, approaching
+      const lunge = smoothstep(1.35, 1.85, tt);
+      const zHead = lerp(2.5, 0.42, lunge) + Math.sin(tt * 3) * 0.05 * (1 - lunge);
+      const target = car.group.localToWorld(new THREE.Vector3(EYE.x * 0.75, EYE.y + 0.05 - lunge * 0.05, zHead));
+      mon.open = smoothstep(1.2, 1.5, tt);
+      if (this.attackStage === 2 && tt > 1.2) {
+        this.attackStage = 3;
+        audio.jumpscare();
+        this.flash = 0.35; this.flashColor.setRGB(0.8, 0.05, 0.05);
+      }
+      mon.updateAttackAnchors();
+      mon.update(dt, this.attackPos.clone(), car.yaw + Math.PI);
+      const head = mon.headWorld(new THREE.Vector3());
+      this.attackPos.add(target.sub(head).multiplyScalar(0.9));
+      this.shake = tt > 1.2 ? 1.4 : 0.5;
+      if (tt > 1.88) {
+        this.blackout = 1;
+        if (this.attackStage === 3) { this.attackStage = 4; audio.devour(); }
+      }
+    }
+    this.flash = Math.max(0, this.flash - dt * 2);
+    this.glitch = tt > 1.2 && tt < 1.9 ? 0.8 : 0.2;
+    this.applyCamera(dt);
+    this.env.update(dt, car.pos, _v.set(0, 0, 0), true);
+
+    if (tt > 3.4 && this.state === 'caught') {
+      this.state = 'over';
+      const dist = car.distance;
+      let newBest = false;
+      if (this.mode === 'endless') { if (dist > records.endlessBest) { records.endlessBest = dist; newBest = true; } }
+      else records.storyBest = Math.max(records.storyBest, car.s - START_S);
+      saveRecords();
+      ui.gameOver({ dist, time: this.runTime, remain: GOAL_S - car.s, endless: this.mode === 'endless', best: records.endlessBest, newBest });
+      this.blackout = 0;
+      mon.endAttack();
+      mon.setVisible(false);
+      this.fear = 0.3;
+      // keep a slow, empty shot of the road behind the menu
+      this.car.speed = 0;
+      audio.menuAmbience(true);
+    }
+  }
+
+  // ------------------------------------------------------------- won
+  beginWin() {
+    this.state = 'won';
+    this.winT = 0;
+    this.mirrorFocus = false;
+    audio.sting(0.5);
+    this.monsterFrozen = this.monsterS;
+    input.unlock();
+    ui.clearHud();
+    ui.show('none');
+  }
+
+  updateWon(dt) {
+    const car = this.car;
+    this.winT += dt;
+    car.update(dt, { throttle: 0, brake: car.speed > 0.5 ? 0.6 : 0, steer: clamp((5 - car.lat) * 0.15, -0.5, 0.5) }, this.road, {}, true);
+    this.road.update(car.s, car.pos, dt);
+    // the creature stops at the edge of the light and backs away
+    this.monsterS = this.monsterFrozen - this.winT * this.winT * 2;
+    this.gap = car.s - this.monsterS;
+    const mp = this.road.pointAt(this.monsterS, 0);
+    this.monster.update(dt, mp, Math.atan2(car.pos.x - mp.x, car.pos.z - mp.z));
+    this.monster.setVisible(this.gap < 170);
+    this.fear = damp(this.fear, 0, 1, dt);
+    this.look.yaw = damp(this.look.yaw, this.winT > 1 && this.winT < 3.5 ? -0.62 : 0, 3, dt);
+    this.look.pitch = damp(this.look.pitch, this.winT > 1 && this.winT < 3.5 ? 0.24 : 0, 3, dt);
+    this.applyCamera(dt);
+    this.env.update(dt, car.pos, _v.set(0, 0, 0), true);
+    if (this.winT > 4.5) ui.fade(true);
+    if (this.winT > 5.5 && this.state === 'won') {
+      this.state = 'winscreen';
+      audio.stopDrive(1);
+      let newBest = false;
+      if (!records.storyCleared || this.runTime < records.storyBestTime) { records.storyBestTime = this.runTime; newBest = records.storyCleared; }
+      records.storyCleared = true;
+      records.storyBest = STORY_GOAL;
+      saveRecords();
+      ui.win({ time: this.runTime, dist: car.distance, newBest });
+      ui.fade(false);
+      audio.menuAmbience(true);
+    }
+  }
+}
+
+// a tall thin figure for roadside appearances
+function makeWatcher() {
+  const g = new THREE.Group();
+  const suit = new THREE.MeshStandardMaterial({ color: 0x030303, roughness: 0.9 });
+  const skin = new THREE.MeshStandardMaterial({ color: 0xe8e4dc, emissive: 0x8a8680, emissiveIntensity: 0.35, fog: false });
+  const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.2, 2.2, 4, 8), suit);
+  body.scale.set(1.2, 1, 0.7); body.position.y = 2.0;
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.22, 16, 12), skin);
+  head.scale.set(0.82, 1.1, 0.9); head.position.y = 3.6;
+  g.add(body, head);
+  for (const s of [-1, 1]) {
+    const arm = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.03, 2.2, 6), suit);
+    arm.position.set(s * 0.32, 2.1, 0); arm.rotation.z = s * 0.06;
+    g.add(arm);
+  }
+  g.visible = false;
+  return g;
+}
+
+const game = new Game();
+window.__game = game; // handy for debugging from the console
+window.__renderer = renderer;
