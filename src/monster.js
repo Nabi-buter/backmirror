@@ -90,7 +90,8 @@ export class Monster {
       skin: new THREE.MeshStandardMaterial({ map: tex.skin, color: 0xf2eee6, roughness: 0.45, emissive: 0x6a6660, emissiveIntensity: 0.32, fog: false }),
       skinFar: null,
       flesh: new THREE.MeshStandardMaterial({ map: tex.flesh, color: 0xb02020, roughness: 0.3, side: THREE.BackSide, emissive: 0x300000, emissiveIntensity: 0.5 }),
-      throat: new THREE.MeshStandardMaterial({ map: tex.flesh, color: 0x7a1010, roughness: 0.35, side: THREE.DoubleSide, emissive: 0x200000 }),
+      throat: new THREE.MeshStandardMaterial({ map: tex.flesh, color: 0x4a0808, roughness: 0.35, side: THREE.DoubleSide, emissive: 0x200000 }),
+      gum: new THREE.MeshStandardMaterial({ color: 0xa89878, roughness: 0.4, emissive: 0x1a1408 }),
       void: new THREE.MeshBasicMaterial({ color: 0x000000 }),
       tooth: new THREE.MeshStandardMaterial({ color: 0xe8dcc0, roughness: 0.3, emissive: 0x2a2418 }),
       tentacle: new THREE.MeshStandardMaterial({ color: 0x3a2828, roughness: 0.22, metalness: 0.2, emissive: 0x100505 }),
@@ -144,10 +145,10 @@ export class Monster {
     for (let ring = 0; ring < 3; ring++) {
       const z = R * (0.4 - ring * 0.45);
       const rr = R * (0.5 - ring * 0.12);
-      const n = 14 - ring * 3;
+      const n = 9 - ring * 2;
       for (let k = 0; k < n; k++) {
         const a = (k / n) * Math.PI * 2 + ring;
-        const tth = add(this.headScale, toothGeo, M.tooth, Math.cos(a) * rr, Math.sin(a) * rr, z);
+        const tth = add(this.headScale, toothGeo, M.gum, Math.cos(a) * rr, Math.sin(a) * rr, z);
         _a.set(-Math.cos(a), -Math.sin(a), 0.5).normalize();
         tth.quaternion.setFromUnitVectors(_yAxis, _a);
         tth.scale.setScalar(1.2 - ring * 0.2);

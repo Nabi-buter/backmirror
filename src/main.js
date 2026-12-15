@@ -20,6 +20,7 @@ const canvas = document.getElementById('game');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.3;
+const BOT = new URLSearchParams(location.search).has('bot'); // self-driving player for balance testing
 const FIXED_DT = parseFloat(new URLSearchParams(location.search).get('fixeddt')) || (new URLSearchParams(location.search).has('fixeddt') ? 1 / 60 : 0); // deterministic stepping for automated tests
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -39,6 +40,7 @@ const _fwd = new THREE.Vector3();
 const _q = new THREE.Quaternion();
 const _frustum = new THREE.Frustum();
 const _pm = new THREE.Matrix4();
+const _dawn = new THREE.Color(0x2c2a3a);
 
 // ------------------------------------------------------------------ mirrors
 class Mirrors {
@@ -302,10 +304,12 @@ class Game {
     switch (this.state) {
       case 'boot': if (inp.skip) ui.emit('boot'); break;
       case 'intro': if (inp.skip) ui.skipIntro(); this.updateAttract(dt, true); break;
-      case 'menu': this.updateAttract(dt); break;
+      case 'menu':
+        if (inp.pause && ['settings', 'howto', 'credits'].includes(ui.current)) ui.show('menu');
+        this.updateAttract(dt); break;
       case 'playing': this.updatePlaying(dt, inp); break;
       case 'paused':
-        if (inp.pause && performance.now() - this.pausedAt > 400) this.resume();
+        if (inp.pause && performance.now() - this.pausedAt > 400) { if (ui.current === 'pause') this.resume(); else ui.show('pause'); }
         return this.render(0);
       case 'caught': this.updateCaught(dt); break;
       case 'won': this.updateWon(dt, inp); break;
@@ -373,6 +377,7 @@ class Game {
       _v2.copy(this.monster.root.position); _v2.y = 3.4;
       _v2.lerp(_v, 0.12);
       this.camera.lookAt(_v2);
+      this.camera.rotateY(0.6); // keep the creature to the right of the menu
       this.camera.fov = 55; this.camera.updateProjectionMatrix();
     } else if (this.camera.parent !== this.car.eye) {
       this.car.eye.add(this.camera);
@@ -382,7 +387,32 @@ class Game {
   }
 
   // ------------------------------------------------------------ gameplay
+  // simple driver used for automated balance runs (?bot)
+  botInput() {
+    const car = this.car, road = this.road;
+    let targetLat = 2;
+    let block = null;
+    for (const ch of road.chunks.values()) {
+      for (const o of ch.obstacles) if (!o.hit && o.s > car.s - 2 && o.s - car.s < 70 && (!block || o.s < block.s)) block = o;
+      for (const p of ch.pickups) if (!p.taken && p.s > car.s + 5 && p.s - car.s < 60 && car.fuel < 85) targetLat = p.lat;
+    }
+    if (block) {
+      const free = [-2, 2].filter((l) => l + 1.1 < block.lat0 || l - 1.1 > block.lat1);
+      if (free.length) targetLat = free.reduce((a, b) => (Math.abs(a - car.lat) < Math.abs(b - car.lat) ? a : b));
+    }
+    const h = road.headingAt(car.s + 4 + car.speed * 0.25);
+    let e = car.yaw - h; e = Math.atan2(Math.sin(e), Math.cos(e));
+    const steer = clamp((targetLat - car.lat) * 0.12 + e * 2.6, -1, 1);
+    const k = road.curveAhead(car.s, 5, 60);
+    const vmax = Math.min(38, Math.sqrt(10 / Math.max(k, 1e-4)) * 0.95);
+    const throttle = car.speed < vmax - 1 ? 1 : 0;
+    const brake = car.speed > vmax + 2 ? 1 : 0;
+    const mirror = (this.runTime % 5) < 1.3;
+    return { throttle, brake, steer, mirror, sideL: false, sideR: false, horn: false, pause: false, lookDX: 0, lookDY: 0, anyLook: false, skip: false };
+  }
+
   updatePlaying(dt, inp) {
+    if (BOT) inp = this.botInput();
     if (inp.pause) { this.pause(); return; }
     if (this.camera.parent !== this.car.eye) {
       this.car.eye.add(this.camera);
@@ -409,7 +439,7 @@ class Game {
     if (!this.monsterSpawned && this.runTime > 7) {
       this.monsterSpawned = true;
       this.spawnTime = this.runTime;
-      this.monsterS = car.s - 105;
+      this.monsterS = car.s - 95;
       mon.setVisible(true);
       mon.initialised = false;
       audio.sting(0.8);
@@ -422,12 +452,12 @@ class Game {
     if (this.monsterSpawned) {
       const ts = this.runTime - this.spawnTime;
       const endless = this.mode === 'endless';
-      let vm = 22.5 + (endless ? 16 * clamp(ts / 420, 0, 1) : 11.5 * clamp(ts / 210, 0, 1));
+      let vm = 22.5 + (endless ? 16 * clamp(ts / 420, 0, 1) : 9.5 * clamp(ts / 240, 0, 1));
       // ...and difficulty grows with distance too
       vm += clamp(car.s / 6000, 0, 1) * 2;
       if (this.watching) vm *= 0.76;
-      if (this.surgeT > 0) { this.surgeT -= dt; vm = Math.max(vm, car.speed + 11); }
-      if (this.gap > 105) vm = Math.max(vm, car.speed + 7);
+      if (this.surgeT > 0) { this.surgeT -= dt; vm = Math.max(vm, car.speed + 9); }
+      if (this.gap > 85) vm = Math.max(vm, car.speed + 5 + (this.gap - 85) * 0.2);
       if (this.gap < 10 && this.surgeT <= 0) vm = Math.min(vm, car.speed + 3.5); // a breath of mercy when it's on you
       this.monsterS += vm * dt;
       this.gap = car.s - this.monsterS;
@@ -436,7 +466,7 @@ class Game {
       this.unwatched = this.watching ? 0 : this.unwatched + dt;
       this.nextSurge -= dt;
       if (this.surgeT <= 0 && ((this.unwatched > 9 && this.gap < 95) || this.nextSurge <= 0)) {
-        this.surgeT = 2.6 + Math.random();
+        this.surgeT = 2.3 + Math.random() * 0.8;
         this.nextSurge = 40 + Math.random() * 35;
         this.unwatched = 4;
         audio.surge();
@@ -727,6 +757,8 @@ class Game {
     this.monster.update(dt, mp, Math.atan2(car.pos.x - mp.x, car.pos.z - mp.z));
     this.monster.setVisible(this.gap < 170);
     this.fear = damp(this.fear, 0, 1, dt);
+    // first light of dawn creeps into the fog
+    this.env.fogColor.lerp(_dawn, 1 - Math.exp(-0.35 * dt));
     this.look.yaw = damp(this.look.yaw, this.winT > 1 && this.winT < 3.5 ? -0.62 : 0, 3, dt);
     this.look.pitch = damp(this.look.pitch, this.winT > 1 && this.winT < 3.5 ? 0.24 : 0, 3, dt);
     this.applyCamera(dt);

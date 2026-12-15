@@ -548,6 +548,11 @@ export class Road {
     const signPole = new THREE.Mesh(new THREE.CylinderGeometry(0.15, 0.15, 7), this.mat.metal);
     signPole.position.set(-9, 3.5, -8.9); grp.add(signPole);
     if (this.stationLight) this.stationLight.intensity = 220;
+    // halo that reads through the fog from far away
+    const halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: this.tex.glow, color: 0xffd9a0, transparent: true, opacity: 0.55, depthWrite: false, fog: false, blending: THREE.AdditiveBlending }));
+    halo.position.set(-3, 5, 0); halo.scale.set(34, 22, 1);
+    grp.add(halo);
+    ch.disposables.push(halo.material);
     this.group.add(grp); ch.meshes.push(grp);
   }
 
