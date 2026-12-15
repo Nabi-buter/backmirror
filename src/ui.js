@@ -34,7 +34,7 @@ export class UI {
     const map = {
       'btn-boot': 'boot', 'btn-story': 'story', 'btn-endless': 'endless',
       'btn-resume': 'resume', 'btn-restart': 'restart', 'btn-quit': 'quit',
-      'btn-retry': 'retry', 'btn-over-menu': 'quit', 'btn-win-menu': 'quit', 'btn-win-endless': 'endless',
+      'btn-retry': 'retry', 'btn-continue': 'continue', 'btn-over-menu': 'quit', 'btn-win-menu': 'quit', 'btn-win-endless': 'endless',
       't-pause': 'pauseTouch',
     };
     for (const [id, ev] of Object.entries(map)) $(id)?.addEventListener('click', () => this.emit(ev));
@@ -54,8 +54,10 @@ export class UI {
     $('touch').classList.toggle('visible', name === 'hud');
     if (name === 'menu') this.renderRecords();
     if (name === 'settings') this._syncSettings();
-    const first = ids[name] && $(ids[name]).querySelector('.btn');
-    if (first && name !== 'hud' && !('ontouchstart' in window)) setTimeout(() => first.focus({ preventScroll: true }), 50);
+    if (ids[name] && name !== 'hud' && !('ontouchstart' in window)) setTimeout(() => {
+      const first = [...$(ids[name]).querySelectorAll('.btn')].find((b) => b.offsetParent !== null);
+      first?.focus({ preventScroll: true });
+    }, 50);
   }
 
   fade(on) { $('fade').classList.toggle('on', on); }
@@ -101,8 +103,12 @@ export class UI {
   hud(data) {
     $('hud-dest').textContent = data.endless ? t('hud.endless') : t('hud.dest');
     $('hud-dist').textContent = data.endless ? `${(data.dist / 1000).toFixed(2)} km` : `${Math.max(0, data.remain / 1000).toFixed(2)} km`;
-    $('fuel-fill').style.width = `${Math.max(0, data.fuel)}%`;
-    $('fuel-fill').parentElement.parentElement.classList.toggle('low', data.fuel < 20);
+    // speed against the pace you must hold (the red mark sits at 60% of the bar)
+    const kmh = Math.max(0, data.speed) * 3.6, safe = data.safe * 3.6;
+    $('speed-num').textContent = Math.round(kmh);
+    $('speed-fill').style.width = `${clamp01(kmh / (safe / 0.6)) * 100}%`;
+    $('speed-mark').style.left = '60%';
+    $('speedo').classList.toggle('slow', data.active && kmh < safe);
     const eye = $('hud-eye');
     eye.classList.toggle('on', data.watching || data.unwatched > 5);
     eye.classList.toggle('warn', !data.watching && data.unwatched > 5);
@@ -135,6 +141,9 @@ export class UI {
 
   // ----------------------------------------------------------- end screens
   gameOver(stats) {
+    const cont = $('btn-continue');
+    cont.style.display = stats.checkpoint ? '' : 'none';
+    if (stats.checkpoint) $('continue-km').textContent = `(${(stats.checkpoint / 1000).toFixed(0)} km)`;
     const subs = t('over.subs');
     $('over-sub').textContent = subs[Math.floor(Math.random() * subs.length)];
     const rows = [
@@ -142,6 +151,7 @@ export class UI {
       `${t('over.time')}: ${fmtTime(stats.time)}`,
     ];
     if (!stats.endless) rows.push(`${t('over.remain')}: ${(Math.max(0, stats.remain) / 1000).toFixed(2)} km`);
+    if (stats.continues) rows.push(`${t('over.continues')}: ${stats.continues}`);
     else rows.push(`${t('over.best')}: ${(stats.best / 1000).toFixed(2)} km ${stats.newBest ? `<span class="new">— ${t('over.newbest')}</span>` : ''}`);
     $('over-stats').innerHTML = rows.join('<br>');
     this.show('over');
@@ -151,6 +161,7 @@ export class UI {
     $('win-stats').innerHTML = [
       `${t('over.time')}: ${fmtTime(stats.time)}${stats.newBest ? ` <span class="new">— ${t('over.newbest')}</span>` : ''}`,
       `${t('over.distance')}: ${(stats.dist / 1000).toFixed(2)} km`,
+      ...(stats.continues ? [`${t('over.continues')}: ${stats.continues}`] : []),
     ].join('<br>');
     this.show('win');
   }
@@ -174,6 +185,8 @@ export class UI {
     document.body.classList.toggle('nohud', !settings.hud);
   }
 }
+
+const clamp01 = (v) => Math.max(0, Math.min(1, v));
 
 export function fmtTime(s) {
   s = Math.max(0, s || 0);

@@ -83,11 +83,16 @@ kbd { display: inline-block; border: 1px solid #555; border-bottom-width: 3px; p
 .hud-dest { font-size: 13px; letter-spacing: 0.2em; color: #8f877b; text-transform: uppercase; }
 .hud-dist { font-size: 26px; color: #e1dacd; margin-top: 4px; font-variant-numeric: tabular-nums; letter-spacing: 0.05em; }
 .hud-top-right { position: absolute; top: 24px; right: 28px; }
-.fuel { display: flex; align-items: center; gap: 10px; }
-.fuel-icon { font-size: 18px; filter: grayscale(1) brightness(1.4); }
-.fuel-bar { width: 160px; height: 8px; border: 1px solid rgba(255,255,255,0.3); background: rgba(0,0,0,0.5); }
-.fuel-fill { height: 100%; width: 100%; background: linear-gradient(90deg, #8a1010, #c9a24a); transition: width .2s linear; }
-.fuel.low .fuel-fill { background: #d11; animation: blink .5s infinite; }
+.speedo { width: 190px; text-shadow: 0 0 6px #000; }
+.speed-row { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 5px; }
+.speed-label { font-size: 11px; letter-spacing: 0.22em; color: #8f877b; text-transform: uppercase; }
+.speed-num { font-size: 20px; color: #e1dacd; font-variant-numeric: tabular-nums; }
+.speed-num::after { content: ' km/h'; font-size: 11px; color: #8f877b; }
+.speed-bar { position: relative; height: 8px; border: 1px solid rgba(255,255,255,0.3); background: rgba(0,0,0,0.5); }
+.speed-fill { height: 100%; width: 0; background: linear-gradient(90deg, #6a5a40, #c9b48a); transition: width .1s linear; }
+.speed-mark { position: absolute; top: -4px; bottom: -4px; width: 2px; background: #d11; box-shadow: 0 0 6px #f22; }
+.speedo.slow .speed-fill { background: #d11; animation: blink .4s infinite; }
+.speedo.slow .speed-label { color: #e33; }
 @keyframes blink { 50% { opacity: .2; } }
 .hud-hint { position: absolute; bottom: 12%; width: 100%; text-align: center; font-size: 18px; letter-spacing: 0.12em;
   color: #e0d8cc; text-shadow: 0 0 10px #000, 0 0 3px #000; opacity: 0; transition: opacity .5s; }

@@ -6,8 +6,8 @@ export class Environment {
     this.scene = scene;
     this.fogColor = new THREE.Color(0x080b11);
     scene.background = this.fogColor.clone();
-    scene.fog = new THREE.FogExp2(this.fogColor.getHex(), 0.03);
-    this.baseDensity = 0.03;
+    scene.fog = new THREE.FogExp2(this.fogColor.getHex(), 0.024);
+    this.baseDensity = 0.024;
 
     this.hemi = new THREE.HemisphereLight(0x2a3a58, 0x0a0c08, 0.5);
     scene.add(this.hemi);

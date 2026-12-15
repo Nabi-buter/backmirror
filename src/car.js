@@ -4,7 +4,7 @@ import { WALL, SHOULDER, ROAD_HALF } from './road.js';
 
 const WHEELBASE = 2.7;
 const MAX_SPEED = 38.5;      // m/s (~139 km/h)
-const OFFROAD_MAX = 13;
+const OFFROAD_MAX = 20;      // grass slows you down, it does not stop you
 const GEARS = [0, 11, 20, 28.5, 36, 60];
 
 export const EYE = new THREE.Vector3(0.38, 1.21, -0.12);
@@ -34,7 +34,6 @@ export class Car {
     this.marks.count = 0; this.marks.frustumCulled = false;
     this.markNext = 0; this.markLast = new THREE.Vector3(1e9, 0, 0);
     scene.add(this.marks);
-    this.fuel = 100;
     this.offroad = 0;        // 0..1
     this.slip = 0;           // tyre squeal amount
     this.bump = 0;           // shake amount
@@ -308,7 +307,7 @@ export class Car {
     };
     gauge(110, 100, 82, Math.abs(this.speed) * 3.6, 160, true, 8);
     gauge(400, 100, 60, this.rpm / 1000, 7, true, 7);
-    // centre: clock, odo, fuel
+    // centre: clock, odo
     ctx.fillStyle = glowCol; ctx.textAlign = 'center';
     ctx.font = 'bold 30px monospace';
     const mm = String(this.clock.m).padStart(2, '0');
@@ -316,13 +315,6 @@ export class Car {
     ctx.font = '14px monospace';
     ctx.fillText(`${(this.distance / 1000).toFixed(1).padStart(6, '0')} km`, 256, 84);
     ctx.fillText(`${Math.round(Math.abs(this.speed) * 3.6)} km/h`, 256, 104);
-    // fuel bar
-    ctx.strokeStyle = glowCol; ctx.lineWidth = 1.5; ctx.strokeRect(206, 128, 100, 12);
-    ctx.fillStyle = this.fuel < 20 ? (Math.floor(performance.now() / 300) % 2 ? '#ff2010' : '#400') : glowCol;
-    ctx.fillRect(208, 130, 96 * clamp(this.fuel / 100, 0, 1), 8);
-    ctx.font = '12px monospace'; ctx.fillStyle = glowCol;
-    ctx.fillText('E', 196, 135); ctx.fillText('F', 316, 135);
-    if (this.fuel < 20) { ctx.fillStyle = '#ff3010'; ctx.fillText('⛽ LOW FUEL', 256, 162); }
     this.clusterTex.needsUpdate = true;
   }
 
@@ -334,7 +326,7 @@ export class Car {
     this.speed = 0; this.steer = 0; this.steerAngle = 0; this.yawRate = 0;
     this.velYaw = this.yaw; this.driftK = 0; this.skid = 0; this.slipAngle = 0;
     this.marks.count = 0; this.markNext = 0;
-    this.fuel = 100; this.distance = 0; this.offroad = 0; this.slip = 0; this.bump = 0;
+    this.distance = 0; this.offroad = 0; this.slip = 0; this.bump = 0;
     this.index = Math.floor(s / 2);
     this.engineOn = true;
     this.clock = { h: 2, m: 47, acc: 0 };
@@ -343,7 +335,7 @@ export class Car {
 
   update(dt, input, road, events, scripted = false) {
     let throttle = input.throttle, brake = input.brake;
-    if (this.fuel <= 0 || !this.engineOn) throttle = 0;
+    if (!this.engineOn) throttle = 0;
     if (scripted) { throttle = 0; }
     this.throttle = throttle;
 
@@ -369,8 +361,8 @@ export class Car {
     const off = clamp((absLat - SHOULDER) / 1.2, 0, 1);
     this.offroad = off;
     if (off > 0) {
-      acc -= Math.sign(v) * off * 6;
-      if (av > OFFROAD_MAX) acc -= Math.sign(v) * (av - OFFROAD_MAX) * 1.6 * off;
+      acc -= Math.sign(v) * off * 4;
+      if (av > OFFROAD_MAX) acc -= Math.sign(v) * (av - OFFROAD_MAX) * 0.6 * off;
     }
     this.speed += acc * dt;
     if (v > 0 && this.speed < 0 && brake === 0) this.speed = 0;
@@ -417,37 +409,36 @@ export class Car {
     if (ds > 0) this.distance += ds;
     this.s = p.s; this.lat = p.lateral;
 
-    // forest wall
+    // forest wall: glancing blows scrape along the trees; only driving into them stops you
     if (Math.abs(this.lat) > WALL - 1.0) {
       const side = Math.sign(this.lat);
-      const impact = Math.abs(this.speed);
+      const h = road.headingAt(this.s);
+      let ang = this.velYaw - h; ang = Math.atan2(Math.sin(ang), Math.cos(ang));
+      const into = Math.abs(this.speed * Math.sin(ang));        // speed toward the trees
       this.lat = side * (WALL - 1.05);
       this.pos.copy(road.pointAt(this.s, this.lat));
       // turn the car back toward the road heading
-      const h = road.headingAt(this.s);
-      this.yaw = lerp(this.yaw, h, 0.6);
+      this.yaw = lerp(this.yaw, h, 0.5);
       this.velYaw = this.yaw; this.driftK = 0;
       this.yawRate = 0;
-      if (impact > 4) {
-        this.speed *= 0.25;
-        events.crash?.(clamp(impact / 30, 0.2, 1), 'tree');
-      } else this.speed *= 0.6;
+      if (into > 7) {
+        this.speed *= clamp(1 - into / 30, 0.35, 0.8);
+        events.crash?.(clamp(into / 25, 0.2, 1), 'tree');
+      } else {
+        this.speed *= 0.97;
+        this.scrape = 0.4;
+      }
     }
+    this.scrape = Math.max(0, (this.scrape || 0) - dt);
 
     // obstacles
     const hit = road.collide(this.s, this.lat);
     if (hit) {
       const impact = Math.abs(this.speed);
-      this.speed *= hit.type === 'log' ? 0.32 : hit.type === 'rocks' ? 0.45 : 0.22;
+      this.speed *= hit.type === 'log' ? 0.5 : hit.type === 'rocks' ? 0.6 : 0.4;
       this.yawRate += (Math.random() - 0.5) * 1.5;
       events.crash?.(clamp(impact / 28, 0.3, 1), hit.type);
     }
-    const pick = road.pickup(this.s, this.lat);
-    if (pick) { this.fuel = Math.min(100, this.fuel + 38); events.pickup?.(); }
-
-    // fuel
-    if (this.engineOn && !scripted) this.fuel = Math.max(0, this.fuel - (0.16 + throttle * 0.95) * dt);
-
     // engine rpm with simple gearbox
     let gear = 1;
     while (gear < GEARS.length - 2 && av > GEARS[gear]) gear++;
@@ -455,13 +446,13 @@ export class Car {
     this.shiftTimer = Math.max(0, this.shiftTimer - dt);
     const lo = GEARS[gear - 1], hi = GEARS[gear];
     const frac = clamp((av - lo) / (hi - lo), 0, 1);
-    const targetRpm = this.engineOn && this.fuel > 0 ? 850 + frac * 4800 + throttle * 600 + (gear === 1 ? 0 : 700) : 0;
+    const targetRpm = this.engineOn ? 850 + frac * 4800 + throttle * 600 + (gear === 1 ? 0 : 700) : 0;
     this.rpm = damp(this.rpm, this.shiftTimer > 0 ? targetRpm * 0.7 : targetRpm, 10, dt);
 
     this._skidMarks();
 
     // shake
-    this.bump = off * clamp(av / 8, 0, 1) + this.slip * 0.4;
+    this.bump = off * clamp(av / 8, 0, 1) + this.slip * 0.4 + this.scrape * 1.5;
 
     // freshener pendulum
     const force = -this.latAccel * 0.12 + (acc * 0.04);

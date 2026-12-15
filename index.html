@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#000000" />
   <meta name="description" content="BACK MIRROR — 새벽의 국도, 백미러 속 그것으로부터 도망쳐라. A first-person driving horror game." />
   <title>BACK MIRROR</title>
-  <meta name="claude:search" content="BACK MIRROR is a first-person 3D driving horror game played in the browser. You drive down a dark, rainy forest road at night and check the rear-view mirror for a slender, tentacle-legged creature chasing your car, collecting fuel and dodging debris to reach a gas station or survive an endless run. Dark red-tinted visuals, jump scares, Korean and English." />
+  <meta name="claude:search" content="BACK MIRROR is a first-person 3D driving horror game played in the browser. You drive down a dark, rainy forest road at night and check the rear-view mirror for a slender, tentacle-legged creature chasing your car, keeping your speed up, drifting through bends and swerving around flare-marked debris to reach a gas station or survive an endless run. Dark red-tinted visuals, jump scares, Korean and English." />
   <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
   <link rel="stylesheet" href="./src/style.css" />
 </head>
@@ -89,7 +89,7 @@
         <ul class="rules">
           <li data-i18n="howto.r1">그것은 당신의 뒤를 쫓는다. 백미러로만 볼 수 있다.</li>
           <li data-i18n="howto.r2">그것은 지켜보는 동안 느려진다. 너무 오래 눈을 떼면 — 달려든다.</li>
-          <li data-i18n="howto.r3">연료통을 주워 기름을 채워라. 기름이 떨어지면 끝이다.</li>
+          <li data-i18n="howto.r3">멈추지 마라. 오른쪽 위 계기의 빨간 선보다 느려지면 그것이 순식간에 따라잡는다.</li>
           <li data-i18n="howto.r4">급커브와 도로 위 잔해를 조심하라. 숲에 처박히면 속도를 잃는다.</li>
         </ul>
         <button class="btn" data-back data-i18n="common.back">돌아가기</button>
@@ -119,7 +119,10 @@
         <div class="hud-dist" id="hud-dist"></div>
       </div>
       <div class="hud-top-right">
-        <div class="fuel"><span class="fuel-icon">⛽</span><div class="fuel-bar"><div class="fuel-fill" id="fuel-fill"></div></div></div>
+        <div class="speedo" id="speedo">
+          <div class="speed-row"><span class="speed-label" data-i18n="hud.safe">멈추지 마라</span><span class="speed-num" id="speed-num">0</span></div>
+          <div class="speed-bar"><div class="speed-fill" id="speed-fill"></div><div class="speed-mark" id="speed-mark"></div></div>
+        </div>
       </div>
       <div class="hud-hint" id="hud-hint"></div>
       <div class="hud-eye" id="hud-eye"><span></span></div>
@@ -145,7 +148,8 @@
         <p class="end-sub" id="over-sub"></p>
         <div class="end-stats" id="over-stats"></div>
         <div class="end-buttons">
-          <button class="btn" id="btn-retry" data-i18n="over.retry">다시 도망치기</button>
+          <button class="btn" id="btn-continue"><span data-i18n="over.continue">체크포인트에서 계속</span> <span id="continue-km"></span></button>
+          <button class="btn" id="btn-retry" data-i18n="over.retry">처음부터 다시</button>
           <button class="btn" id="btn-over-menu" data-i18n="pause.quit">메인 메뉴</button>
         </div>
       </div>

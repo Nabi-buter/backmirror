@@ -252,3 +252,22 @@ export function chevronTexture() {
   t.colorSpace = THREE.SRGBColorSpace;
   return t;
 }
+
+// red-rimmed warning triangle with an exclamation mark
+export function warnTexture() {
+  const [c, ctx] = canvas(128, 128);
+  ctx.clearRect(0, 0, 128, 128);
+  const tri = (inset) => {
+    ctx.beginPath();
+    ctx.moveTo(64, 8 + inset * 1.6); ctx.lineTo(122 - inset * 1.4, 118 - inset * 0.8); ctx.lineTo(6 + inset * 1.4, 118 - inset * 0.8);
+    ctx.closePath();
+  };
+  ctx.fillStyle = '#e01810'; tri(0); ctx.fill();
+  ctx.fillStyle = '#f2eee4'; tri(12); ctx.fill();
+  ctx.fillStyle = '#111';
+  ctx.fillRect(58, 46, 12, 40);
+  ctx.fillRect(58, 92, 12, 11);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}

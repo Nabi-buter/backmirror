@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
-import { mulberry32, clamp, smoothstep, signTexture, chevronTexture } from './util.js';
+import { mulberry32, clamp, smoothstep, signTexture, chevronTexture, warnTexture } from './util.js';
 import { t } from './i18n.js';
 
 export const DS = 2;                 // metres between centreline samples
@@ -146,8 +146,10 @@ export class Road {
       wreckDark: new THREE.MeshStandardMaterial({ color: 0x0a0a0a, roughness: 0.3, metalness: 0.2 }),
       rust: new THREE.MeshLambertMaterial({ color: 0x4a2a18 }),
       hazard: new THREE.MeshBasicMaterial({ color: 0xff8a10 }),
-      can: new THREE.MeshStandardMaterial({ color: 0xb01010, roughness: 0.45, metalness: 0.3, emissive: 0x300000 }),
-      canGlow: new THREE.SpriteMaterial({ map: tex.glow, color: 0xffcc66, transparent: true, opacity: 0.55, depthWrite: false, blending: THREE.AdditiveBlending }),
+      // road flares in front of every obstacle: unfogged, so they read from far away
+      flare: new THREE.SpriteMaterial({ map: tex.glow, color: 0xff2a10, transparent: true, opacity: 0.9, depthWrite: false, blending: THREE.AdditiveBlending, fog: false }),
+      flareCore: new THREE.MeshBasicMaterial({ color: 0xff5030, fog: false }),
+      warn: new THREE.MeshBasicMaterial({ map: warnTexture(), transparent: true, alphaTest: 0.3, side: THREE.DoubleSide }),
       chevron: new THREE.MeshBasicMaterial({ map: chevronTexture(), color: 0x9a9a9a }),
     };
 
@@ -200,10 +202,10 @@ export class Road {
     };
 
     // obstacle prototypes
-    this.geo.log = new THREE.CylinderGeometry(0.32, 0.38, 4.6, 8).rotateZ(Math.PI / 2);
+    this.geo.log = new THREE.CylinderGeometry(0.32, 0.38, 4.0, 8).rotateZ(Math.PI / 2);
     this.geo.rock = new THREE.DodecahedronGeometry(0.6, 0);
-    this.geo.can = new THREE.BoxGeometry(0.34, 0.46, 0.17);
-    this.geo.canHandle = new THREE.TorusGeometry(0.07, 0.02, 4, 8, Math.PI);
+    this.geo.flare = new THREE.CylinderGeometry(0.035, 0.035, 0.3, 5).translate(0, 0.15, 0);
+    this.geo.warn = new THREE.PlaneGeometry(0.95, 0.85);
     this.geo.signPost = new THREE.CylinderGeometry(0.05, 0.05, 2.6, 6).translate(0, 1.3, 0);
     this.geo.chevron = new THREE.PlaneGeometry(0.75, 0.75);
 
@@ -224,8 +226,7 @@ export class Road {
     this.hazardTime += dt;
     const blink = (Math.sin(this.hazardTime * 7) > 0) ? 1 : 0.08;
     this.mat.hazard.color.setRGB(1 * blink, 0.55 * blink, 0.06 * blink);
-    this.mat.canGlow.opacity = 0.35 + 0.25 * Math.sin(this.hazardTime * 4);
-
+    
     const cur = Math.floor(carS / CHUNK_LEN);
     const want = new Set();
     for (let c = Math.max(0, cur - KEEP_BEHIND); c <= cur + BUILD_AHEAD; c++) want.add(c);
@@ -234,13 +235,8 @@ export class Road {
     for (const [c, ch] of this.chunks) if (!want.has(c)) { this._disposeChunk(ch); this.chunks.delete(c); changed = true; }
     if (changed) this._rebuildInstances();
 
-    // spinning fuel cans
-    for (const ch of this.chunks.values()) {
-      for (const p of ch.pickups) if (!p.taken) {
-        p.mesh.rotation.y += dt * 1.6;
-        p.mesh.position.y = 0.45 + Math.sin(this.hazardTime * 2 + p.s) * 0.08;
-      }
-    }
+    // flares sputter
+    this.mat.flare.opacity = 0.75 + 0.25 * Math.sin(this.hazardTime * 23) * Math.sin(this.hazardTime * 7.3);
 
     // ground follows
     const gx = Math.round(carPos.x / 8) * 8, gz = Math.round(carPos.z / 8) * 8;
@@ -281,7 +277,7 @@ export class Road {
     this.ensureSamples((i1 + 2) * DS);
     const s0 = i0 * DS;
     const rng = mulberry32((this.seed * 7919 + c * 104729) >>> 0);
-    const ch = { c, meshes: [], trees: [], dead: [], posts: [], reflL: [], reflR: [], poles: [], obstacles: [], pickups: [], disposables: [] };
+    const ch = { c, meshes: [], trees: [], dead: [], posts: [], reflL: [], reflR: [], poles: [], obstacles: [], disposables: [] };
     const add = (m) => { this.group.add(m); ch.meshes.push(m); return m; };
 
     // surfaces
@@ -393,41 +389,19 @@ export class Road {
     }
 
     // ---- gameplay objects ----
-    const startS = this.start + 300;
-    const reserved = [];
-    const free = (s) => reserved.every((r) => Math.abs(r - s) > 22);
-    const beforeGoal = (s) => this.endless || s < this.goal - 250;
 
-    // obstacles
-    const pObs = clamp(0.22 + s0 / 9000, 0, 0.8);
-    const nObs = (rng() < pObs ? 1 : 0) + (s0 > 2500 && rng() < pObs * 0.5 ? 1 : 0);
-    for (let n = 0; n < nObs; n++) {
-      const s = s0 + 10 + rng() * (CHUNK_LEN - 20);
-      if (s < startS || !free(s) || !beforeGoal(s)) continue;
-      reserved.push(s);
-      const r = rng();
-      const lane = rng() < 0.5 ? -1 : 1;
-      if (r < 0.45) this._addLog(ch, s, lane, rng);
-      else if (r < 0.75) this._addWreck(ch, s, lane, rng);
-      else this._addRocks(ch, s, lane, rng);
-    }
-
-    // fuel: spaced out along the road rather than left to chance, so a run never hits a long dry stretch
-    if (this.nextCan === undefined) this.nextCan = this.start + 260;
-    while (this.nextCan < s0 + CHUNK_LEN) {
-      let placed = false;
-      if (this.nextCan >= s0 && beforeGoal(this.nextCan)) {
-        for (const off of [0, 14, -14, 28, -28]) {
-          const s = this.nextCan + off;
-          if (s < s0 + 4 || s > s0 + CHUNK_LEN - 4 || !free(s)) continue;
-          reserved.push(s);
-          this._addCan(ch, s, (rng() < 0.5 ? -1 : 1) * (1.2 + rng() * 1.6));
-          placed = true;
-          break;
-        }
-      }
-      const spacing = this.endless ? 330 + Math.min(this.nextCan / 40, 220) : 330;
-      this.nextCan += spacing + rng() * 140 + (placed ? 0 : -spacing * 0.6);
+    // Obstacles are spaced out (never two in a row), only placed where the road runs
+    // straight for a good stretch before them, block one lane, and are announced by a
+    // warning sign and burning flares you can see well before the headlights reach them.
+    // The plan is fixed per road, so a chunk rebuilt after a checkpoint gets the same ones.
+    this._planObstacles(s0 + CHUNK_LEN);
+    for (const o of this.obsPlan) {
+      if (o.s < s0 || o.s >= s0 + CHUNK_LEN) continue;
+      const orng = mulberry32(o.seed);
+      if (o.kind === 'log') this._addLog(ch, o.s, o.lane, orng);
+      else if (o.kind === 'wreck') this._addWreck(ch, o.s, o.lane, orng);
+      else this._addRocks(ch, o.s, o.lane, orng);
+      this._addWarning(ch, o.s, o.lane);
     }
 
     // destination
@@ -438,20 +412,20 @@ export class Road {
 
   _addLog(ch, s, lane, rng) {
     const m = new THREE.Mesh(this.geo.log, this.mat.log);
-    const lat = lane * 2.1;
+    const lat = lane * 2.4;
     m.position.copy(this.pointAt(s, lat)); m.position.y = 0.36;
-    m.rotation.y = this.headingAt(s) + (rng() - 0.5) * 0.5;
+    m.rotation.y = this.headingAt(s) + (rng() - 0.5) * 0.3;
     m.castShadow = true;
     this.group.add(m); ch.meshes.push(m);
     // a few broken branches
     for (let i = 0; i < 3; i++) {
       const b = new THREE.Mesh(this.geo.signPost, this.mat.log);
       b.scale.set(1.5, 0.4 + rng() * 0.4, 1.5);
-      b.position.copy(this.pointAt(s + (rng() - 0.5) * 1.2, lat + (rng() - 0.5) * 3)); b.position.y = 0.4;
+      b.position.copy(this.pointAt(s + (rng() - 0.5) * 1.2, lat + (rng() - 0.5) * 2.4)); b.position.y = 0.4;
       b.rotation.set(rng() * 2 - 1, rng() * 6, rng() * 2 - 1);
       this.group.add(b); ch.meshes.push(b);
     }
-    ch.obstacles.push({ s, lat0: lat - 2.4, lat1: lat + 2.4, len: 0.8, hit: false, type: 'log' });
+    ch.obstacles.push({ s, lat0: lat - 1.9, lat1: lat + 1.9, len: 0.8, hit: false, type: 'log' });
   }
 
   _addWreck(ch, s, lane, rng) {
@@ -472,45 +446,71 @@ export class Road {
       h.position.set(x, 0.75, -2.17); grp.add(h);
       ch.disposables.push(h.geometry);
     }
-    const lat = lane * (1.6 + rng() * 0.8);
+    const lat = lane * (2.2 + rng() * 0.5);
     grp.position.copy(this.pointAt(s, lat));
-    const yaw = (rng() - 0.5) * 0.8;
+    const yaw = (rng() - 0.5) * 0.5;
     grp.rotation.y = this.headingAt(s) + yaw;
     grp.rotation.z = (rng() - 0.5) * 0.08;
     body.castShadow = cab.castShadow = true;
     this.group.add(grp); ch.meshes.push(grp);
     ch.disposables.push(body.geometry, cab.geometry);
-    const half = 1.25 + Math.abs(Math.sin(yaw)) * 1.6;
+    const half = 1.1 + Math.abs(Math.sin(yaw)) * 1.5;
     ch.obstacles.push({ s, lat0: lat - half, lat1: lat + half, len: 2.4, hit: false, type: 'wreck' });
   }
 
   _addRocks(ch, s, lane, rng) {
-    const lat = lane * 2;
+    const lat = lane * 2.4;
     for (let i = 0; i < 5; i++) {
       const m = new THREE.Mesh(this.geo.rock, this.mat.rock);
       const sc = 0.4 + rng() * 0.8;
       m.scale.set(sc, sc * 0.7, sc);
-      m.position.copy(this.pointAt(s + (rng() - 0.5) * 3, lat + (rng() - 0.5) * 3)); m.position.y = sc * 0.3;
+      m.position.copy(this.pointAt(s + (rng() - 0.5) * 3, lat + (rng() - 0.5) * 2.4)); m.position.y = sc * 0.3;
       m.rotation.set(rng() * 3, rng() * 3, rng() * 3);
       m.castShadow = true;
       this.group.add(m); ch.meshes.push(m);
     }
-    ch.obstacles.push({ s, lat0: lat - 2.1, lat1: lat + 2.1, len: 1.8, hit: false, type: 'rocks' });
+    ch.obstacles.push({ s, lat0: lat - 1.8, lat1: lat + 1.8, len: 1.8, hit: false, type: 'rocks' });
   }
 
-  _addCan(ch, s, lat) {
-    const grp = new THREE.Group();
-    const body = new THREE.Mesh(this.geo.can, this.mat.can);
-    const handle = new THREE.Mesh(this.geo.canHandle, this.mat.metal);
-    handle.position.y = 0.26;
-    const spout = new THREE.Mesh(this.geo.signPost, this.mat.metal);
-    spout.scale.set(0.8, 0.05, 0.8); spout.position.set(0.12, 0.23, 0); spout.rotation.z = -0.6;
-    const glow = new THREE.Sprite(this.mat.canGlow);
-    glow.scale.set(2.2, 2.2, 1);
-    grp.add(body, handle, spout, glow);
-    grp.position.copy(this.pointAt(s, lat)); grp.position.y = 0.45;
-    this.group.add(grp); ch.meshes.push(grp);
-    ch.pickups.push({ s, lat, mesh: grp, taken: false });
+  _planObstacles(upto) {
+    if (!this.obsPlan) { this.obsPlan = []; this.obsRng = mulberry32((this.seed * 31 + 7) >>> 0); this.nextObs = this.start + 520; }
+    const rng = this.obsRng;
+    while (this.nextObs < upto) {
+      const s = this.nextObs;
+      if (!this.endless && s > this.goal - 250) { this.nextObs = Infinity; break; }
+      let ok = true;
+      for (let d = -130; d <= 15; d += 5) if (Math.abs(this.curvature(s + d)) > 1 / 260) { ok = false; break; }
+      if (!ok) { this.nextObs += 25; continue; }   // not here: try a bit further on
+      const r = rng();
+      this.obsPlan.push({ s, kind: r < 0.45 ? 'log' : r < 0.75 ? 'wreck' : 'rocks', lane: rng() < 0.5 ? -1 : 1, seed: (rng() * 1e9) | 0 });
+      const prog = this.endless ? clamp((s - this.start) / 9000, 0, 1) : clamp((s - this.start) / (this.goal - this.start), 0, 1);
+      this.nextObs += (this.endless ? 520 - 300 * prog : 520 - 230 * prog) + rng() * 160;
+    }
+  }
+
+  _addWarning(ch, s, lane) {
+    const h = this.headingAt(s);
+    // a row of flares across the blocked lane, a few metres before the obstacle
+    for (let i = 0; i < 3; i++) {
+      const fs = s - 7 - i * 1.5, fl = lane * (1.2 + i * 1.3);
+      const p = this.pointAt(fs, fl);
+      const core = new THREE.Mesh(this.geo.flare, this.mat.flareCore);
+      core.position.copy(p);
+      const glow = new THREE.Sprite(this.mat.flare);
+      glow.position.set(p.x, 0.4, p.z); glow.scale.set(2.3, 2.3, 1);
+      this.group.add(core, glow); ch.meshes.push(core, glow);
+    }
+    // warning triangle on the shoulder further back
+    const ws = s - 75;
+    const sign = new THREE.Group();
+    const plate = new THREE.Mesh(this.geo.warn, this.mat.warn);
+    plate.position.y = 2.0;
+    const post = new THREE.Mesh(this.geo.signPost, this.mat.metal);
+    post.scale.y = 0.65;
+    sign.add(plate, post);
+    sign.position.copy(this.pointAt(ws, lane * (SHOULDER + 0.6)));
+    sign.rotation.y = h + Math.PI;
+    this.group.add(sign); ch.meshes.push(sign);
   }
 
   _addStation(ch) {
@@ -586,27 +586,13 @@ export class Road {
   }
 
   // check obstacle collisions in a road-space window
-  collide(s, lat, halfWidth = 0.9, halfLen = 2.2) {
+  collide(s, lat, halfWidth = 0.8, halfLen = 2.2) {
     for (const ch of this.chunks.values()) {
       for (const o of ch.obstacles) {
         if (o.hit) continue;
         if (Math.abs(o.s - s) < o.len + halfLen && lat + halfWidth > o.lat0 && lat - halfWidth < o.lat1) {
           o.hit = true;
           return o;
-        }
-      }
-    }
-    return null;
-  }
-
-  pickup(s, lat) {
-    for (const ch of this.chunks.values()) {
-      for (const p of ch.pickups) {
-        if (p.taken) continue;
-        if (Math.abs(p.s - s) < 2.6 && Math.abs(p.lat - lat) < 1.8) {
-          p.taken = true;
-          p.mesh.visible = false;
-          return p;
         }
       }
     }
