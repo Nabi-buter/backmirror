@@ -41,15 +41,16 @@ export class Environment {
     this.rain.visible = enabled;
     if (enabled) {
       const p = this.rain.geometry.attributes.position.array;
-      const vx = -velocity.x * 0.03, vz = -velocity.z * 0.03;
+      // streaks stretch with speed: at the top end the rain comes at you in lines
+      const vx = -velocity.x * 0.045, vz = -velocity.z * 0.045;
       for (let i = 0; i < this.rainCount; i++) {
         const k = i * 6;
         let x = p[k], y = p[k + 1], z = p[k + 2];
         y -= this.rainSpeed[i] * dt;
-        if (y < 0 || Math.abs(x - center.x) > 20 || Math.abs(z - center.z) > 20) {
+        if (y < center.y - 2 || Math.abs(x - center.x) > 20 || Math.abs(z - center.z) > 20) {
           x = center.x + (Math.random() - 0.5) * 40;
           z = center.z + (Math.random() - 0.5) * 40;
-          y = 10 + Math.random() * 8;
+          y = center.y + 8 + Math.random() * 10;
         }
         p[k] = x; p[k + 1] = y; p[k + 2] = z;
         p[k + 3] = x + vx; p[k + 4] = y - 0.55; p[k + 5] = z + vz;

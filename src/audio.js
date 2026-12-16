@@ -250,9 +250,11 @@ export class AudioEngine {
     n.engLP.frequency.setTargetAtTime(280 + s.throttle * 1400 + s.rpm * 0.12, t, k);
     n.engine.gain.setTargetAtTime(s.rpm > 100 ? 0.16 + s.throttle * 0.1 : 0, t, 0.1);
     const v = Math.abs(s.speed);
-    n.road.gain.setTargetAtTime(clamp(v / 35, 0, 1) * 0.55, t, k);
+    const air = s.air ? 0.15 : 1;
+    n.road.gain.setTargetAtTime(clamp(v / 40, 0, 1) * 0.55 * air, t, k);
     n.roadBP.frequency.setTargetAtTime(150 + v * 12, t, k);
-    n.wind.gain.setTargetAtTime(Math.pow(clamp(v / 38, 0, 1), 2) * 0.12, t, k);
+    // wind is the sound of speed: it swells hard toward the top end
+    n.wind.gain.setTargetAtTime(Math.pow(clamp(v / 44, 0, 1), 2.2) * 0.26, t, k);
     n.gravel.gain.setTargetAtTime(s.offroad * clamp(v / 10, 0, 1) * 0.12, t, 0.03);
     n.rumble.gain.setTargetAtTime(s.offroad * clamp(v / 10, 0, 1) * 1.2, t, 0.03);
     n.squeal.gain.setTargetAtTime(s.slip * 0.09, t, 0.03);
@@ -308,21 +310,46 @@ export class AudioEngine {
     }
   }
 
-  pickup() {
+  // start-light beeps: three low, one high
+  beep(go = false) {
     if (!this.ready) return;
     const t = this.ctx.currentTime;
-    [660, 990].forEach((f, i) => {
-      const o = this._osc('triangle', f); const g = this._gain(0);
-      o.connect(g).connect(this.sfx); g.connect(this.reverb);
-      this._env(g, t + i * 0.08, 0.005, 0.15, 0.4);
-      o.start(t + i * 0.08); o.stop(t + i * 0.08 + 0.5);
-    });
-    // glug
-    const n = this._noiseSrc(this.brown); const bp = this._filter('bandpass', 300, 5); const g = this._gain(0);
+    const o = this._osc('square', go ? 880 : 440); const lp = this._filter('lowpass', 2200); const g = this._gain(0);
+    o.connect(lp).connect(g).connect(this.sfx); g.connect(this.reverb);
+    this._env(g, t, 0.004, go ? 0.13 : 0.1, go ? 0.7 : 0.25);
+    o.start(t); o.stop(t + (go ? 0.8 : 0.3));
+  }
+
+  // wood creak + rush of air as the wheels leave the ramp
+  jump(k = 1) {
+    if (!this.ready) return;
+    const t = this.ctx.currentTime;
+    const n = this._noiseSrc(); const bp = this._filter('bandpass', 700, 1.2); const g = this._gain(0);
     n.connect(bp).connect(g).connect(this.sfx);
-    bp.frequency.setValueAtTime(200, t); bp.frequency.linearRampToValueAtTime(600, t + 0.4);
-    this._env(g, t, 0.02, 0.5, 0.4);
-    n.start(t); n.stop(t + 0.5);
+    bp.frequency.setValueAtTime(500, t); bp.frequency.exponentialRampToValueAtTime(1800, t + 0.5);
+    this._env(g, t, 0.05, 0.25 * k, 0.6);
+    n.start(t); n.stop(t + 0.8);
+    if (k > 0.5) {
+      const o = this._osc('sawtooth', 120); const og = this._gain(0); const lp = this._filter('lowpass', 500, 4);
+      o.frequency.exponentialRampToValueAtTime(70, t + 0.12);
+      o.connect(lp).connect(og).connect(this.sfx);
+      this._env(og, t, 0.003, 0.12, 0.12);
+      o.start(t); o.stop(t + 0.2);
+    }
+  }
+
+  land(k = 1) {
+    if (!this.ready) return;
+    const t = this.ctx.currentTime;
+    const o = this._osc('sine', 70); const og = this._gain(0);
+    o.frequency.exponentialRampToValueAtTime(32, t + 0.25);
+    o.connect(og).connect(this.sfx);
+    this._env(og, t, 0.004, 0.9 * k, 0.3);
+    o.start(t); o.stop(t + 0.4);
+    const n = this._noiseSrc(this.brown); const lp = this._filter('lowpass', 700); const g = this._gain(0);
+    n.connect(lp).connect(g).connect(this.sfx);
+    this._env(g, t, 0.004, 0.6 * k, 0.25);
+    n.start(t); n.stop(t + 0.4);
   }
 
   shift() {

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { heightAt } from './terrain.js';
 import { clamp, lerp, damp, smoothstep } from './util.js';
 
 const SEG = 26;       // tentacle segments
@@ -285,7 +286,7 @@ export class Monster {
     out.set(Math.sin(t.ang) * t.reach, 0, Math.cos(t.ang) * t.reach);
     out.applyQuaternion(this.root.quaternion).add(this.root.position);
     out.addScaledVector(this.vel, 0.22);
-    out.y = 0;
+    out.y = heightAt(out.x, out.z);
     return out;
   }
 

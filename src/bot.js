@@ -10,9 +10,9 @@ export class HumanBot {
     this.rand = () => { x ^= x << 13; x >>>= 0; x ^= x >> 17; x ^= x << 5; x >>>= 0; return x / 4294967296; };
     const k = this.skill;
     this.reaction = lerp(0.6, 0.28, k);          // seconds from seeing something to acting on it
-    this.notice = lerp(70, 115, k);              // metres at which flare-marked debris is recognised
-    this.preview = lerp(45, 85, k);              // how far ahead bends are judged
-    this.gripUse = lerp(7.2, 9.4, k);            // how hard it dares to corner (m/s² of 10.5)
+    this.notice = lerp(40, 60, k);               // metres at which debris is recognised (it shows up late now)
+    this.preview = lerp(55, 95, k);              // how far ahead bends are judged (the turn signal helps)
+    this.gripUse = lerp(8.2, 10.7, k);           // how hard it dares to corner (m/s² of 12)
     this.brakeLate = lerp(4.5, 1.5, k);          // m/s over the safe bend speed before it brakes
     this.glanceEvery = lerp(9, 5.5, k);          // seconds between mirror checks
     this.glanceLen = lerp(1.1, 0.7, k);

@@ -1,11 +1,14 @@
 import * as THREE from 'three';
 import { clamp, lerp, damp } from './util.js';
 import { WALL, SHOULDER, ROAD_HALF } from './road.js';
+import { heightAt } from './terrain.js';
 
 const WHEELBASE = 2.7;
-const MAX_SPEED = 38.5;      // m/s (~139 km/h)
-const OFFROAD_MAX = 20;      // grass slows you down, it does not stop you
-const GEARS = [0, 11, 20, 28.5, 36, 60];
+const MAX_SPEED = 46;        // m/s (~166 km/h)
+const OFFROAD_MAX = 21;      // grass slows you down, it does not stop you
+const GEARS = [0, 12, 22, 31, 39.5, 70];
+const GRAVITY = 15;          // a little heavier than real: jumps feel punchy, not floaty
+const GRIP = 12;
 
 export const EYE = new THREE.Vector3(0.38, 1.28, -0.05);
 const HEAD_I = 2200;
@@ -25,6 +28,18 @@ export class Car {
     this.yawRate = 0;
     this.s = 0; this.lat = 0; this.index = 0;
     this.velYaw = 0; this.driftK = 0; this.skid = 0; this.slipAngle = 0;
+    // vertical: the land rises and falls, ramps throw you
+    this.vy = 0; this.air = false; this.airT = 0; this.pitch = 0; this.roll = 0; this.landed = 0; this.rampH = 0;
+
+    // tyre smoke while sliding
+    const smokeMat = new THREE.SpriteMaterial({ map: tex.glow, color: 0x8a8a90, transparent: true, opacity: 0, depthWrite: false });
+    this.smoke = [];
+    for (let i = 0; i < 36; i++) {
+      const sp = new THREE.Sprite(smokeMat.clone());
+      sp.visible = false; scene.add(sp);
+      this.smoke.push({ sp, life: 0, vel: new THREE.Vector3() });
+    }
+    this.smokeNext = 0; this.smokeT = 0;
 
     // skid marks left on the road while sliding (seen behind you in the mirrors)
     const markGeo = new THREE.PlaneGeometry(0.24, 0.7).rotateX(-Math.PI / 2);
@@ -67,6 +82,8 @@ export class Car {
       fabric: new THREE.MeshStandardMaterial({ map: tex.fabric, color: 0x4a423c, roughness: 1 }),
       headliner: new THREE.MeshStandardMaterial({ color: 0x4a4744, roughness: 1 }),
       paint: new THREE.MeshStandardMaterial({ color: 0x3a0c0c, roughness: 0.35, metalness: 0.6 }),
+      // what you see from the seat is old, rained-on paint: no mirror glare in the middle of the view
+      hood: new THREE.MeshStandardMaterial({ color: 0x2a0a0a, roughness: 0.85, metalness: 0.15 }),
       chrome: new THREE.MeshStandardMaterial({ color: 0x999999, roughness: 0.25, metalness: 1 }),
       black: new THREE.MeshStandardMaterial({ color: 0x080808, roughness: 0.6 }),
       tail: new THREE.MeshStandardMaterial({ color: 0x400000, emissive: 0xff1a1a, emissiveIntensity: 0.6 }),
@@ -125,11 +142,11 @@ export class Car {
     // windshield header strip
     box(1.6, 0.08, 0.12, M.headliner, 0, 1.47, 0.42);
     // window sills (outside line)
-    box(0.06, 0.06, 2.9, M.paint, 0.86, 0.98, -0.4);
-    box(0.06, 0.06, 2.9, M.paint, -0.86, 0.98, -0.4);
+    box(0.06, 0.06, 2.9, M.hood, 0.86, 0.98, -0.4);
+    box(0.06, 0.06, 2.9, M.hood, -0.86, 0.98, -0.4);
 
     // exterior: hood, sides, trunk
-    box(1.7, 0.08, 1.3, M.paint, 0, 0.86, 1.85, 0.09);
+    box(1.7, 0.08, 1.3, M.hood, 0, 0.86, 1.85, 0.09);
     box(0.04, 0.58, 4.5, M.paint, 0.9, 0.62, 0.05);
     box(0.04, 0.58, 4.5, M.paint, -0.9, 0.62, 0.05);
     box(1.76, 0.58, 0.04, M.paint, 0, 0.62, -2.27);
@@ -305,7 +322,7 @@ export class Car {
       ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + Math.cos(a) * (r - 6), cy + Math.sin(a) * (r - 6)); ctx.stroke();
       ctx.fillStyle = '#222'; ctx.beginPath(); ctx.arc(cx, cy, 6, 0, Math.PI * 2); ctx.fill();
     };
-    gauge(110, 100, 82, Math.abs(this.speed) * 3.6, 160, true, 8);
+    gauge(110, 100, 82, Math.abs(this.speed) * 3.6, 200, true, 8);
     gauge(400, 100, 60, this.rpm / 1000, 7, true, 7);
     // centre: clock, odo
     ctx.fillStyle = glowCol; ctx.textAlign = 'center';
@@ -325,6 +342,8 @@ export class Car {
     this.yaw = road.headingAt(s);
     this.speed = 0; this.steer = 0; this.steerAngle = 0; this.yawRate = 0;
     this.velYaw = this.yaw; this.driftK = 0; this.skid = 0; this.slipAngle = 0;
+    this.vy = 0; this.air = false; this.airT = 0; this.pitch = 0; this.roll = 0; this.landed = 0; this.rampH = 0;
+    for (const p of this.smoke) { p.life = 0; p.sp.visible = false; }
     this.marks.count = 0; this.markNext = 0;
     this.distance = 0; this.offroad = 0; this.slip = 0; this.bump = 0;
     this.index = Math.floor(s / 2);
@@ -343,8 +362,8 @@ export class Car {
     const v = this.speed;
     const av = Math.abs(v);
     // keyboard steering is all-or-nothing, so wind it in gently at speed (prevents twitchy, jittery straights)
-    this.steer = damp(this.steer, input.steer, input.steer === 0 ? 6 : lerp(lerp(4.5, 3.2, clamp(av / 30, 0, 1)), 7, this.driftK), dt);
-    const maxSteer = lerp(0.55, 0.07, clamp(av / 34, 0, 1));
+    this.steer = damp(this.steer, input.steer, input.steer === 0 ? 6 : lerp(lerp(4.5, 3.0, clamp(av / 36, 0, 1)), 7, this.driftK), dt);
+    const maxSteer = lerp(0.55, 0.062, clamp(av / 40, 0, 1));
     this.steerAngle = -this.steer * maxSteer;   // positive steer = right = negative yaw
 
     // longitudinal
@@ -353,9 +372,12 @@ export class Car {
     else if (brake > 0 && v <= 0.5) acc -= 5 * brake;   // reverse
     if (throttle > 0) {
       if (v < -0.5) acc += 17 * throttle;
-      else acc += throttle * 8.8 * (1 - Math.pow(clamp(v / MAX_SPEED, 0, 1), 2.2)) * (this.shiftTimer > 0 ? 0.35 : 1);
+      else acc += throttle * 10.5 * (1 - Math.pow(clamp(v / MAX_SPEED, 0, 1), 2.2)) * (this.shiftTimer > 0 ? 0.35 : 1);
     }
-    acc -= v * 0.045 + Math.sign(v) * 0.35;  // drag + rolling
+    if (this.air) acc = 0;                    // wheels spinning in the air
+    acc -= v * 0.04 + Math.sign(v) * 0.35;   // drag + rolling
+    // hills: climbing costs speed, a descent gives it back
+    if (!this.air) acc -= GRAVITY * 0.55 * Math.sin(this.pitch);
     // off-road
     const absLat = Math.abs(this.lat);
     const off = clamp((absLat - SHOULDER) / 1.2, 0, 1);
@@ -372,12 +394,12 @@ export class Car {
     // lateral: kinematic bicycle with a grip limit, plus a handbrake drift.
     // The body (yaw) and the direction of travel (velYaw) are separate: with grip the travel
     // direction snaps to the body; in a drift the tail steps out and the car slides.
-    const wantDrift = !!input.drift && av > 9 && !scripted;
+    const wantDrift = !!input.drift && av > 11 && !scripted && !this.air;
     this.driftK = damp(this.driftK, wantDrift ? 1 : 0, wantDrift ? 5 : 2.5, dt);
     const dk = this.driftK;
-    const want = (this.speed * Math.tan(this.steerAngle)) / WHEELBASE * (1 + 0.9 * dk);
-    const grip = 10.5 - off * 4;
-    const maxRate = av > 1 ? (grip / av) * (1 + 1.3 * dk) : 99;
+    const want = (this.speed * Math.tan(this.steerAngle)) / WHEELBASE * (1 + 0.9 * dk) * (this.air ? 0.15 : 1);
+    const grip = GRIP - off * 4.5;
+    const maxRate = av > 1 ? (grip / av) * (1 + 1.4 * dk) : 99;
     let rate = clamp(want, -maxRate, maxRate);
     const over = Math.abs(want) - maxRate;
     this.slip = damp(this.slip, over > 0 ? clamp(over / maxRate, 0, 1) * clamp(av / 15, 0, 1) * (1 - dk) : 0, 8, dt);
@@ -388,15 +410,15 @@ export class Car {
     // travel direction follows the body: fast with grip, lazily while sliding, and never
     // turning harder than the tyres allow (a drift corners ~35% harder than grip, at a cost)
     let sa = this.yaw - this.velYaw; sa = Math.atan2(Math.sin(sa), Math.cos(sa));
-    const pathMax = av > 1 ? (grip * (1 + 0.35 * dk)) / av : 99;
-    const follow = clamp(sa * lerp(9, 2.2, dk), -pathMax, pathMax);
+    const pathMax = this.air ? 0 : av > 1 ? (grip * (1 + 0.5 * dk)) / av : 99;
+    const follow = clamp(sa * lerp(9, 2.4, dk), -pathMax, pathMax);
     this.velYaw += (this.speed >= 0 ? follow : sa * 9) * dt;
     sa = this.yaw - this.velYaw; sa = Math.atan2(Math.sin(sa), Math.cos(sa));
     if (Math.abs(sa) > 0.9) { this.velYaw = this.yaw - Math.sign(sa) * 0.9; sa = Math.sign(sa) * 0.9; } // no spin-outs
     this.slipAngle = sa;
     this.skid = clamp(Math.abs(sa) * 3, 0, 1) * clamp(av / 12, 0, 1);
     // sliding scrubs speed (and the throttle holds it in the slide)
-    this.speed -= Math.sign(this.speed) * Math.max(0, Math.abs(Math.sin(sa)) - 0.05) * (7 - throttle * 2.5) * dt;
+    if (!this.air) this.speed -= Math.sign(this.speed) * Math.max(0, Math.abs(Math.sin(sa)) - 0.06) * (5.5 - throttle * 2.5) * dt;
     this.latAccel = follow * this.speed;
 
     this.pos.x += Math.sin(this.velYaw) * this.speed * dt;
@@ -408,6 +430,7 @@ export class Car {
     const ds = p.s - this.s;
     if (ds > 0) this.distance += ds;
     this.s = p.s; this.lat = p.lateral;
+    this._vertical(dt, road, events);
 
     // forest wall: glancing blows scrape along the trees; only driving into them stops you
     if (Math.abs(this.lat) > WALL - 1.0) {
@@ -416,7 +439,9 @@ export class Car {
       let ang = this.velYaw - h; ang = Math.atan2(Math.sin(ang), Math.cos(ang));
       const into = Math.abs(this.speed * Math.sin(ang));        // speed toward the trees
       this.lat = side * (WALL - 1.05);
+      const wy = this.pos.y;
       this.pos.copy(road.pointAt(this.s, this.lat));
+      if (this.air) this.pos.y = wy;
       // turn the car back toward the road heading
       this.yaw = lerp(this.yaw, h, 0.5);
       this.velYaw = this.yaw; this.driftK = 0;
@@ -432,7 +457,7 @@ export class Car {
     this.scrape = Math.max(0, (this.scrape || 0) - dt);
 
     // obstacles
-    const hit = road.collide(this.s, this.lat);
+    const hit = road.collide(this.s, this.lat, 0.8, 2.2, this.pos.y - heightAt(this.pos.x, this.pos.z));
     if (hit) {
       const impact = Math.abs(this.speed);
       this.speed *= hit.type === 'log' ? 0.5 : hit.type === 'rocks' ? 0.6 : 0.4;
@@ -452,7 +477,9 @@ export class Car {
     this._skidMarks();
 
     // shake
-    this.bump = off * clamp(av / 8, 0, 1) + this.slip * 0.4 + this.scrape * 1.5;
+    this.bump = (this.air ? 0 : off * clamp(av / 8, 0, 1)) + this.slip * 0.4 + this.scrape * 1.5 + this.landed;
+    this.landed = Math.max(0, this.landed - dt * 2.5);
+    this._smoke(dt);
 
     // freshener pendulum
     const force = -this.latAccel * 0.12 + (acc * 0.04);
@@ -484,13 +511,13 @@ export class Car {
   }
 
   _skidMarks() {
-    if (this.skid < 0.3 && this.slip < 0.35) { this.markLast.set(1e9, 0, 0); return; }
+    if ((this.skid < 0.3 && this.slip < 0.35) || this.air) { this.markLast.set(1e9, 0, 0); return; }
     if (this.markLast.distanceToSquared(this.pos) < 0.36) return;
     this.markLast.copy(this.pos);
     const m = new THREE.Matrix4(), q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), this.velYaw);
     for (const x of [-0.78, 0.78]) {
       const p = new THREE.Vector3(x, 0.03, -1.3).applyAxisAngle(new THREE.Vector3(0, 1, 0), this.yaw).add(this.pos);
-      p.y = 0.03;
+      p.y = heightAt(p.x, p.z) + 0.045;
       m.compose(p, q, new THREE.Vector3(1, 1, 1));
       this.marks.setMatrixAt(this.markNext, m);
       this.markNext = (this.markNext + 1) % 700;
@@ -499,9 +526,79 @@ export class Car {
     this.marks.instanceMatrix.needsUpdate = true;
   }
 
+  // the land under the car, ramps and jumps
+  _vertical(dt, road, events) {
+    const x = this.pos.x, z = this.pos.z;
+    const ramp = road.rampAt(this.s, this.lat);
+    const ground = heightAt(x, z) + ramp;
+    // body attitude from the slope under the wheels
+    const fx = Math.sin(this.yaw), fz = Math.cos(this.yaw);
+    const hF = heightAt(x + fx * 1.4, z + fz * 1.4), hB = heightAt(x - fx * 1.4, z - fz * 1.4);
+    const hR = heightAt(x - fz * 0.8, z + fx * 0.8), hL = heightAt(x + fz * 0.8, z - fx * 0.8);
+    let pitch = Math.atan2(hF - hB, 2.8), roll = Math.atan2(hL - hR, 1.6);
+    if (ramp > 0) pitch = Math.atan2(road.rampAt(this.s + 1, this.lat) - road.rampAt(this.s - 1, this.lat), 2) + pitch;
+
+    if (!this.air) {
+      const prevY = this.pos.y;
+      const gvy = (ground - prevY) / Math.max(dt, 1e-4);   // how fast the ground lifts the car
+      // the ground falls away faster than gravity can follow: crests and ramp lips launch you
+      if (gvy < this.vy - GRAVITY * dt - 0.6 && this.speed > 8) {
+        this.air = true; this.airT = 0;
+        if (this.rampH > 0.3) { this.speed = Math.min(this.speed + 2.5, MAX_SPEED + 3); events.jump?.(1); }
+        else events.jump?.(0.3);
+      } else {
+        this.vy = clamp(gvy, -30, 30);
+        this.pos.y = ground;
+      }
+    }
+    if (this.air) {
+      this.airT += dt;
+      this.vy -= GRAVITY * dt;
+      this.pos.y += this.vy * dt;
+      if (this.pos.y <= ground) {
+        const impact = Math.max(0, -this.vy);
+        this.pos.y = ground; this.air = false;
+        this.landed = clamp(impact / 9, 0, 1) * 0.9;
+        if (impact > 3) { this.speed *= 0.985; events.land?.(clamp(impact / 10, 0.1, 1)); }
+        this.vy = 0;
+      }
+      // in the air the nose follows the arc a little
+      pitch = lerp(this.pitch, Math.atan2(this.vy, Math.max(8, this.speed)) * 0.6, 1 - Math.exp(-2.5 * dt));
+      roll = this.roll * Math.exp(-2 * dt);
+    }
+    this.rampH = ramp;
+    this.pitch = damp(this.pitch, pitch, this.air ? 30 : 10, dt);
+    this.roll = damp(this.roll, roll, 10, dt);
+  }
+
+  _smoke(dt) {
+    const amt = Math.max(this.skid, this.slip) * (this.air ? 0 : 1);
+    this.smokeT -= dt;
+    if (amt > 0.35 && Math.abs(this.speed) > 8 && this.smokeT <= 0) {
+      this.smokeT = 0.05;
+      for (const x of [-0.8, 0.8]) {
+        const p = this.smoke[this.smokeNext]; this.smokeNext = (this.smokeNext + 1) % this.smoke.length;
+        p.sp.position.set(x, 0.3, -1.4).applyAxisAngle(_Y, this.yaw).add(this.pos);
+        p.vel.set(Math.sin(this.velYaw) * this.speed * 0.35 + (Math.random() - 0.5), 0.6 + Math.random() * 0.6, Math.cos(this.velYaw) * this.speed * 0.35 + (Math.random() - 0.5));
+        p.life = 1; p.amt = amt; p.sp.visible = true;
+      }
+    }
+    for (const p of this.smoke) {
+      if (p.life <= 0) continue;
+      p.life -= dt * 0.9;
+      if (p.life <= 0) { p.sp.visible = false; continue; }
+      p.sp.position.addScaledVector(p.vel, dt);
+      p.vel.multiplyScalar(Math.exp(-1.5 * dt));
+      const k = 1 - p.life;
+      p.sp.scale.setScalar(0.8 + k * 3.5);
+      p.sp.material.opacity = Math.sin(Math.min(1, p.life) * Math.PI) * 0.22 * p.amt;
+    }
+  }
+
   _apply() {
     this.group.position.copy(this.pos);
-    this.group.rotation.set(0, this.yaw, 0);
+    this.group.rotation.order = 'YXZ';
+    this.group.rotation.set(-this.pitch, this.yaw, this.roll);
   }
 
   setMirrorTextures(rear, left, right) {
@@ -519,10 +616,12 @@ export class Car {
   dispose() {
     this.scene.remove(this.group);
     this.scene.remove(this.marks); this.marks.geometry.dispose(); this.marks.material.dispose(); this.marks.dispose();
+    for (const p of this.smoke) { this.scene.remove(p.sp); p.sp.material.dispose(); }
     this.group.traverse((o) => { if (o.geometry) o.geometry.dispose(); });
     for (const m of Object.values(this.M)) m.dispose();
     this.clusterTex.dispose();
   }
 }
 
+const _Y = new THREE.Vector3(0, 1, 0);
 export { ROAD_HALF };

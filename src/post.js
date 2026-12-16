@@ -15,6 +15,7 @@ const HorrorShader = {
     glitch: { value: 0 },
     res: { value: new THREE.Vector2(1, 1) },
     grain: { value: 1 },
+    speed: { value: 0 },
   },
   vertexShader: /* glsl */`
     varying vec2 vUv;
@@ -22,7 +23,7 @@ const HorrorShader = {
   `,
   fragmentShader: /* glsl */`
     uniform sampler2D tDiffuse;
-    uniform float time, fear, flash, blackout, glitch, grain;
+    uniform float time, fear, flash, blackout, glitch, grain, speed;
     uniform vec3 flashColor;
     uniform vec2 res;
     varying vec2 vUv;
@@ -44,6 +45,13 @@ const HorrorShader = {
       col.r = texture2D(tDiffuse, uv + dir * ca).r;
       col.g = texture2D(tDiffuse, uv).g;
       col.b = texture2D(tDiffuse, uv - dir * ca).b;
+      // speed: the edges of the view smear toward the centre
+      if (speed > 0.01) {
+        float m = smoothstep(0.18, 0.62, d) * speed;
+        vec3 acc = col;
+        for (int i = 1; i <= 5; i++) acc += texture2D(tDiffuse, uv - dir * (float(i) * 0.016 * m)).rgb;
+        col = mix(col, acc / 6.0, clamp(m * 1.6, 0.0, 1.0));
+      }
       // red pressure at the edges when it is close
       float edge = smoothstep(0.25, 0.8, d);
       col = mix(col, col * vec3(1.25, 0.55, 0.55) + vec3(0.05, 0.0, 0.0) * edge, f2 * 0.6 * edge + f2 * 0.15);

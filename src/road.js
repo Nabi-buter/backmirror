@@ -1,7 +1,8 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
-import { mulberry32, clamp, smoothstep, signTexture, chevronTexture, warnTexture } from './util.js';
+import { mulberry32, clamp, smoothstep, signTexture, chevronTexture } from './util.js';
 import { t } from './i18n.js';
+import { heightAt, setTerrain, setFlat } from './terrain.js';
 
 export const DS = 2;                 // metres between centreline samples
 export const ROAD_HALF = 4;          // asphalt half width (two lanes)
@@ -11,6 +12,8 @@ const CS = 50;                       // samples per chunk (100 m)
 const CHUNK_LEN = CS * DS;
 const KEEP_BEHIND = 2;               // chunks kept behind the player (mirror view)
 const BUILD_AHEAD = 4;               // chunks built ahead
+const GRID_N = 121, GRID_CELL = 4;   // terrain patch around the player (480 m)
+const ROAD_COLS = [-ROAD_HALF - 0.4, -2.2, 0, 2.2, ROAD_HALF + 0.4];
 
 const _v = new THREE.Vector3();
 const _m = new THREE.Matrix4();
@@ -31,12 +34,15 @@ export class Road {
     this.ph = [r() * 100, r() * 100, r() * 100, r() * 100, r() * 100];
     this.sign = r() < 0.5 ? 1 : -1;
 
+    setTerrain(this.seed);
     this.xs = [0]; this.zs = [0]; this.hs = [0]; this.ks = [0];
     this.chunks = new Map();
     this.group = new THREE.Group();
     scene.add(this.group);
     this.hazardTime = 0;
 
+    // the destination sits on level ground
+    if (!this.endless) { const g = this.pointAt(this.goal, 15); setFlat(g.x, g.z); }
     this._initShared();
     this.ensureSamples(CHUNK_LEN * (BUILD_AHEAD + 2));
 
@@ -45,15 +51,23 @@ export class Road {
     if (!this.endless) {
       this.stationLight = new THREE.PointLight(0xfff0d0, 0, 60, 1.5);
       this.stationLight.position.copy(this.pointAt(this.goal, 12));
-      this.stationLight.position.y = 4.3;
+      this.stationLight.position.y += 4.3;
       this.group.add(this.stationLight);
     }
   }
 
   // ------------------------------------------------------------------ curve
+  // curvature the road actually has at s (after the no-looping rule below)
   curvature(s) {
+    s = Math.max(0, s);
+    this.ensureSamples(s + DS * 2);
+    const f = s / DS, i = Math.floor(f), tt = f - i;
+    return this.ks[i] + (this.ks[i + 1] - this.ks[i]) * tt;
+  }
+
+  _rawCurvature(s) {
     const p = this.ph;
-    const diff = this.endless ? 0.5 + 0.5 * clamp(s / 6000, 0, 1.2) : 0.45 + 0.55 * clamp(s / 5000, 0, 1);
+    const diff = this.endless ? 0.55 + 0.5 * clamp(s / 6000, 0, 1.2) : 0.55 + 0.55 * clamp(s / 5000, 0, 1);
     let shape = 0.62 * Math.sin(s / 170 + p[0]) + 0.38 * Math.sin(s / 71 + p[1]) + 0.22 * Math.sin(s / 37 + p[2]);
     shape = clamp(shape, -1, 1);
     // gate: alternate between straights and winding stretches
@@ -64,18 +78,27 @@ export class Road {
     return this.sign * shape * gate * intro * outro * diff * (1 / 52);
   }
 
+  // The road never turns back on itself: the heading stays within ~80 degrees of its overall
+  // direction, so it can wind and snake but never loop round into an earlier stretch.
+  _limit(k, h) {
+    const a = Math.abs(h);
+    if (Math.sign(k) === Math.sign(h)) k *= 1 - smoothstep(0.85, 1.4, a);   // no further out
+    if (a > 1.1) k -= Math.sign(h) * smoothstep(1.1, 1.4, a) * (1 / 160);  // and drift back
+    return k;
+  }
+
   ensureSamples(maxS) {
     const xs = this.xs, zs = this.zs, hs = this.hs, ks = this.ks;
+    if (ks.length === 1) ks[0] = this._limit(this._rawCurvature(0), 0);
     while ((xs.length - 1) * DS < maxS) {
       const i = xs.length - 1;
-      const s = i * DS;
-      const k = this.curvature(s);
+      const k = ks[i];
       const h = hs[i] + k * DS;
       const hm = (hs[i] + h) * 0.5;
       xs.push(xs[i] + Math.sin(hm) * DS);
       zs.push(zs[i] + Math.cos(hm) * DS);
       hs.push(h);
-      ks.push(this.curvature(s + DS));
+      ks.push(this._limit(this._rawCurvature((i + 1) * DS), h));
     }
   }
 
@@ -89,7 +112,8 @@ export class Road {
     const x = this.xs[i] + (this.xs[i + 1] - this.xs[i]) * tt;
     const z = this.zs[i] + (this.zs[i + 1] - this.zs[i]) * tt;
     const h = this.hs[i] + (this.hs[i + 1] - this.hs[i]) * tt;
-    out.set(x - Math.cos(h) * lat, 0, z + Math.sin(h) * lat);
+    const px = x - Math.cos(h) * lat, pz = z + Math.sin(h) * lat;
+    out.set(px, heightAt(px, pz), pz);
     return out;
   }
 
@@ -115,6 +139,50 @@ export class Road {
     const along = dx * Math.sin(h) + dz * Math.cos(h);
     const lateral = -dx * Math.cos(h) + dz * Math.sin(h);
     return { s: best * DS + along, lateral, index: best };
+  }
+
+  // what the wheels stand on: the land plus any ramp
+  groundAt(x, z, s, lat) {
+    return heightAt(x, z) + this.rampAt(s, lat);
+  }
+
+  rampAt(s, lat) {
+    for (const ch of this.chunks.values()) for (const r of ch.ramps) {
+      if (s >= r.s0 && s < r.s1 && lat > r.lat0 && lat < r.lat1) return r.h * (s - r.s0) / (r.s1 - r.s0);
+    }
+    return 0;
+  }
+
+  // distance from a world point to the road centreline, looking within +-win metres of s
+  _roadDist(x, z, s, win) {
+    const n = this.xs.length - 1;
+    const i0 = clamp(Math.floor((s - win) / DS), 0, n), i1 = clamp(Math.ceil((s + win) / DS), 0, n);
+    let best = Infinity;
+    for (let i = i0; i <= i1; i += 2) {
+      const dx = x - this.xs[i], dz = z - this.zs[i];
+      const d = dx * dx + dz * dz;
+      if (d < best) best = d;
+    }
+    return Math.sqrt(best);
+  }
+
+  // the next bend, pace-note style: { dist, dir (-1 left / 1 right / 0 straight), sev 1..4 }
+  nextCurve(s, from = 10, to = 230) {
+    let start = -1, dir = 0, maxK = 0;
+    for (let d = from; d <= to; d += 4) {
+      const k = this.curvature(s + d);
+      if (start < 0) {
+        if (Math.abs(k) > 1 / 240) { start = d; dir = k > 0 ? -1 : 1; maxK = Math.abs(k); }
+      } else {
+        if (Math.sign(k) !== -dir || Math.abs(k) < 1 / 500) break;
+        maxK = Math.max(maxK, Math.abs(k));
+      }
+    }
+    // already in a bend: keep showing it until it straightens out
+    const here = this.curvature(s);
+    if (start < 0 && Math.abs(here) > 1 / 240) return { dist: 0, dir: here > 0 ? -1 : 1, sev: sevOf(Math.abs(here)) };
+    if (start < 0) return { dist: 0, dir: 0, sev: 0 };
+    return { dist: start, dir, sev: sevOf(maxK) };
   }
 
   // strongest curvature in a window ahead (for warnings / AI)
@@ -146,10 +214,12 @@ export class Road {
       wreckDark: new THREE.MeshStandardMaterial({ color: 0x0a0a0a, roughness: 0.3, metalness: 0.2 }),
       rust: new THREE.MeshLambertMaterial({ color: 0x4a2a18 }),
       hazard: new THREE.MeshBasicMaterial({ color: 0xff8a10 }),
-      // road flares in front of every obstacle: unfogged, so they read from far away
-      flare: new THREE.SpriteMaterial({ map: tex.glow, color: 0xff2a10, transparent: true, opacity: 0.9, depthWrite: false, blending: THREE.AdditiveBlending, fog: false }),
-      flareCore: new THREE.MeshBasicMaterial({ color: 0xff5030, fog: false }),
-      warn: new THREE.MeshBasicMaterial({ map: warnTexture(), transparent: true, alphaTest: 0.3, side: THREE.DoubleSide }),
+      // a dying flare in front of each obstacle: it sits in the fog like everything else,
+      // so it shows up about when the debris itself does
+      flare: new THREE.SpriteMaterial({ map: tex.glow, color: 0xff2a10, transparent: true, opacity: 0.6, depthWrite: false, blending: THREE.AdditiveBlending }),
+      flareCore: new THREE.MeshBasicMaterial({ color: 0xa02818 }),
+      ramp: new THREE.MeshLambertMaterial({ map: tex.bark, color: 0xc89a68, side: THREE.DoubleSide }),
+      rampEdge: new THREE.MeshLambertMaterial({ color: 0xd8c890 }),
       chevron: new THREE.MeshBasicMaterial({ map: chevronTexture(), color: 0x9a9a9a }),
     };
 
@@ -205,19 +275,20 @@ export class Road {
     this.geo.log = new THREE.CylinderGeometry(0.32, 0.38, 4.0, 8).rotateZ(Math.PI / 2);
     this.geo.rock = new THREE.DodecahedronGeometry(0.6, 0);
     this.geo.flare = new THREE.CylinderGeometry(0.035, 0.035, 0.3, 5).translate(0, 0.15, 0);
-    this.geo.warn = new THREE.PlaneGeometry(0.95, 0.85);
+    this.geo.ramp = rampGeometry(RAMP_W, RAMP_L, RAMP_H);
+    this.geo.rampEdge = new THREE.BoxGeometry(RAMP_W, 0.06, 0.12).translate(0, RAMP_H - 0.02, RAMP_L - 0.06);
     this.geo.signPost = new THREE.CylinderGeometry(0.05, 0.05, 2.6, 6).translate(0, 1.3, 0);
     this.geo.chevron = new THREE.PlaneGeometry(0.75, 0.75);
 
-    // ground plane follows the player
+    // the land: a height-field patch that follows the player
     const gtex = tex.ground;
-    gtex.repeat.set(200, 200);
-    this.ground = new THREE.Mesh(
-      new THREE.PlaneGeometry(800, 800),
-      new THREE.MeshLambertMaterial({ map: gtex, color: 0x6a6a60 })
-    );
-    this.ground.rotation.x = -Math.PI / 2;
+    gtex.repeat.set(1, 1);
+    const ggeo = new THREE.PlaneGeometry(GRID_CELL * (GRID_N - 1), GRID_CELL * (GRID_N - 1), GRID_N - 1, GRID_N - 1).rotateX(-Math.PI / 2);
+    this.ground = new THREE.Mesh(ggeo, new THREE.MeshLambertMaterial({ map: gtex, color: 0x6a6a60 }));
+    this.ground.frustumCulled = false;
     this.ground.receiveShadow = true;
+    this.groundAt0 = new Float32Array(ggeo.attributes.position.array); // local x/z of every vertex
+    this.groundCenter = null;
     this.group.add(this.ground);
   }
 
@@ -238,58 +309,73 @@ export class Road {
     // flares sputter
     this.mat.flare.opacity = 0.75 + 0.25 * Math.sin(this.hazardTime * 23) * Math.sin(this.hazardTime * 7.3);
 
-    // ground follows
-    const gx = Math.round(carPos.x / 8) * 8, gz = Math.round(carPos.z / 8) * 8;
-    this.ground.position.set(gx, -0.02, gz);
-    this.ground.material.map.offset.set((gx / 4) % 1, (-gz / 4) % 1);
+    // land follows (rebuilt in steps, on a fixed world grid so it never swims)
+    if (!this.groundCenter || Math.abs(carPos.x - this.groundCenter.x) > 40 || Math.abs(carPos.z - this.groundCenter.z) > 40) {
+      const gx = Math.round(carPos.x / 8) * 8, gz = Math.round(carPos.z / 8) * 8;
+      this.groundCenter = { x: gx, z: gz };
+      const g = this.ground.geometry, pos = g.attributes.position.array, uv = g.attributes.uv.array, base = this.groundAt0;
+      for (let i = 0, j = 0; i < pos.length; i += 3, j += 2) {
+        const wx = gx + base[i], wz = gz + base[i + 2];
+        pos[i + 1] = heightAt(wx, wz) - 0.12;
+        uv[j] = wx / 4; uv[j + 1] = -wz / 4;
+      }
+      this.ground.position.set(gx, 0, gz);
+      g.attributes.position.needsUpdate = true; g.attributes.uv.needsUpdate = true;
+      g.computeVertexNormals();
+      g.computeBoundingSphere();
+    }
   }
 
-  _ribbon(i0, i1, latA, latB, y, uA, uB, vScale) {
-    const rows = i1 - i0 + 1;
-    const pos = new Float32Array(rows * 2 * 3);
-    const uv = new Float32Array(rows * 2 * 2);
-    const nor = new Float32Array(rows * 2 * 3);
+  // a strip along the road; lats are the columns across it, y is the height above the land
+  _ribbon(i0, i1, lats, y, uA, uB, vScale) {
+    const rows = i1 - i0 + 1, cols = lats.length;
+    const pos = new Float32Array(rows * cols * 3);
+    const uv = new Float32Array(rows * cols * 2);
     const idx = [];
+    const l0 = lats[0], lw = lats[cols - 1] - lats[0];
     for (let r = 0; r < rows; r++) {
       const i = i0 + r;
       const h = this.hs[i], cx = this.xs[i], cz = this.zs[i];
       const rx = -Math.cos(h), rz = Math.sin(h);
-      pos.set([cx + rx * latA, y, cz + rz * latA, cx + rx * latB, y, cz + rz * latB], r * 6);
       const v = (i * DS) / vScale;
-      uv.set([uA, v, uB, v], r * 4);
-      nor.set([0, 1, 0, 0, 1, 0], r * 6);
-      if (r < rows - 1) {
-        const a = r * 2, b = a + 1, c = a + 2, d = a + 3;
-        idx.push(a, b, c, b, d, c);
+      for (let c = 0; c < cols; c++) {
+        const x = cx + rx * lats[c], z = cz + rz * lats[c];
+        pos.set([x, heightAt(x, z) + y, z], (r * cols + c) * 3);
+        uv.set([uA + (uB - uA) * (lats[c] - l0) / lw, v], (r * cols + c) * 2);
+        if (r < rows - 1 && c < cols - 1) {
+          const a = r * cols + c, b = a + 1, cc = a + cols, d = cc + 1;
+          idx.push(a, b, cc, b, d, cc);
+        }
       }
     }
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-    g.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
     g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
     g.setIndex(idx);
+    g.computeVertexNormals();
     g.computeBoundingSphere();
     return g;
   }
 
   _buildChunk(c) {
     const i0 = c * CS, i1 = i0 + CS;
-    this.ensureSamples((i1 + 2) * DS);
+    this.ensureSamples((i1 + 2) * DS + 160);
     const s0 = i0 * DS;
     const rng = mulberry32((this.seed * 7919 + c * 104729) >>> 0);
-    const ch = { c, meshes: [], trees: [], dead: [], posts: [], reflL: [], reflR: [], poles: [], obstacles: [], disposables: [] };
+    const ch = { c, meshes: [], trees: [], dead: [], posts: [], reflL: [], reflR: [], poles: [], obstacles: [], ramps: [], disposables: [] };
     const add = (m) => { this.group.add(m); ch.meshes.push(m); return m; };
 
     // surfaces
-    const road = add(new THREE.Mesh(this._ribbon(i0, i1, -ROAD_HALF - 0.4, ROAD_HALF + 0.4, 0.02, 0, 1, 16), this.mat.road));
+    const road = add(new THREE.Mesh(this._ribbon(i0, i1, ROAD_COLS, 0.03, 0, 1, 16), this.mat.road));
     road.receiveShadow = true;
-    const shL = add(new THREE.Mesh(this._ribbon(i0, i1, -SHOULDER - 1.8, -ROAD_HALF - 0.4, 0.01, 0, 2, 4), this.mat.gravel));
-    const shR = add(new THREE.Mesh(this._ribbon(i0, i1, ROAD_HALF + 0.4, SHOULDER + 1.8, 0.01, 0, 2, 4), this.mat.gravel));
+    const shL = add(new THREE.Mesh(this._ribbon(i0, i1, [-SHOULDER - 1.8, -ROAD_HALF - 0.4], 0.015, 0, 2, 4), this.mat.gravel));
+    const shR = add(new THREE.Mesh(this._ribbon(i0, i1, [ROAD_HALF + 0.4, SHOULDER + 1.8], 0.015, 0, 2, 4), this.mat.gravel));
     shL.receiveShadow = shR.receiveShadow = true;
     ch.disposables.push(road.geometry, shL.geometry, shR.geometry);
 
     const place = (s, lat, rotY, scale, list, sy = scale) => {
       const p = this.pointAt(s, lat, _v);
+      p.y -= 0.1;
       _q.setFromAxisAngle(_up, rotY);
       _s.set(scale, sy, scale);
       list.push(new THREE.Matrix4().compose(p.clone(), _q.clone(), _s.clone()));
@@ -305,12 +391,17 @@ export class Road {
       if (nearStation && side > 0 && lat < 40) continue;
       if (side < 0 && Math.abs(lat - 12) < 1.2) lat += 2.5; // keep the power line corridor clear
       const sc = 0.75 + rng() * 0.7;
-      if (rng() < 0.16) place(s, side * lat, rng() * 6.28, sc, ch.dead);
-      else place(s, side * lat, rng() * 6.28, sc, ch.trees, sc * (0.9 + rng() * 0.4));
+      const dead = rng() < 0.16, rot = rng() * 6.28, sy = sc * (0.9 + rng() * 0.4);
+      // on a tight bend a tree far out on the inside can end up beside (or on) another part of
+      // the road: keep every tree clear of all road nearby, not just of the stretch it belongs to
+      const p = this.pointAt(s, side * lat, _v);
+      if (this._roadDist(p.x, p.z, s, lat + 70) < WALL + 0.4) continue;
+      if (dead) place(s, side * lat, rot, sc, ch.dead);
+      else place(s, side * lat, rot, sc, ch.trees, sy);
     }
 
-    // delineator posts every 25 m (amber left, red right as seen driving)
-    for (let s = Math.ceil(s0 / 25) * 25; s < s0 + CHUNK_LEN; s += 25) {
+    // delineator posts every 20 m (amber left, red right as seen driving): they sell the speed
+    for (let s = Math.ceil(s0 / 20) * 20; s < s0 + CHUNK_LEN; s += 20) {
       const h = this.headingAt(s);
       place(s, -SHOULDER, h, 1, ch.posts); place(s, -SHOULDER, h, 1, ch.reflL);
       place(s, SHOULDER, h, 1, ch.posts); place(s, SHOULDER, h, 1, ch.reflR);
@@ -330,7 +421,8 @@ export class Road {
               const tt = kk / segs;
               const s = poleS[j] + (poleS[j + 1] - poleS[j]) * tt;
               const p = this.pointAt(s, -12 + off * 1.0, new THREE.Vector3());
-              p.y = 8.35 - Math.sin(tt * Math.PI) * 1.4;
+              const a = this.pointAt(poleS[j], -12 + off), b = this.pointAt(poleS[j + 1], -12 + off);
+              p.y = a.y + (b.y - a.y) * tt + 8.35 - Math.sin(tt * Math.PI) * 1.4;
               pts.push(p.x, p.y, p.z);
             }
           }
@@ -394,7 +486,7 @@ export class Road {
     // straight for a good stretch before them, block one lane, and are announced by a
     // warning sign and burning flares you can see well before the headlights reach them.
     // The plan is fixed per road, so a chunk rebuilt after a checkpoint gets the same ones.
-    this._planObstacles(s0 + CHUNK_LEN);
+    this._planObstacles(s0 + CHUNK_LEN + 200);   // ahead, so a ramp before the next chunk's debris lands here
     for (const o of this.obsPlan) {
       if (o.s < s0 || o.s >= s0 + CHUNK_LEN) continue;
       const orng = mulberry32(o.seed);
@@ -403,6 +495,7 @@ export class Road {
       else this._addRocks(ch, o.s, o.lane, orng);
       this._addWarning(ch, o.s, o.lane);
     }
+    for (const r of this.rampPlan) if (r.s >= s0 && r.s < s0 + CHUNK_LEN) this._addRamp(ch, r.s, r.lane);
 
     // destination
     if (!this.endless && this.goal >= s0 && this.goal < s0 + CHUNK_LEN) this._addStation(ch);
@@ -413,7 +506,7 @@ export class Road {
   _addLog(ch, s, lane, rng) {
     const m = new THREE.Mesh(this.geo.log, this.mat.log);
     const lat = lane * 2.4;
-    m.position.copy(this.pointAt(s, lat)); m.position.y = 0.36;
+    m.position.copy(this.pointAt(s, lat)); m.position.y += 0.36;
     m.rotation.y = this.headingAt(s) + (rng() - 0.5) * 0.3;
     m.castShadow = true;
     this.group.add(m); ch.meshes.push(m);
@@ -421,11 +514,11 @@ export class Road {
     for (let i = 0; i < 3; i++) {
       const b = new THREE.Mesh(this.geo.signPost, this.mat.log);
       b.scale.set(1.5, 0.4 + rng() * 0.4, 1.5);
-      b.position.copy(this.pointAt(s + (rng() - 0.5) * 1.2, lat + (rng() - 0.5) * 2.4)); b.position.y = 0.4;
+      b.position.copy(this.pointAt(s + (rng() - 0.5) * 1.2, lat + (rng() - 0.5) * 2.4)); b.position.y += 0.4;
       b.rotation.set(rng() * 2 - 1, rng() * 6, rng() * 2 - 1);
       this.group.add(b); ch.meshes.push(b);
     }
-    ch.obstacles.push({ s, lat0: lat - 1.9, lat1: lat + 1.9, len: 0.8, hit: false, type: 'log' });
+    ch.obstacles.push({ s, lat0: lat - 1.9, lat1: lat + 1.9, len: 0.8, h: 0.75, hit: false, type: 'log' });
   }
 
   _addWreck(ch, s, lane, rng) {
@@ -455,7 +548,7 @@ export class Road {
     this.group.add(grp); ch.meshes.push(grp);
     ch.disposables.push(body.geometry, cab.geometry);
     const half = 1.1 + Math.abs(Math.sin(yaw)) * 1.5;
-    ch.obstacles.push({ s, lat0: lat - half, lat1: lat + half, len: 2.4, hit: false, type: 'wreck' });
+    ch.obstacles.push({ s, lat0: lat - half, lat1: lat + half, len: 2.4, h: 1.45, hit: false, type: 'wreck' });
   }
 
   _addRocks(ch, s, lane, rng) {
@@ -464,53 +557,64 @@ export class Road {
       const m = new THREE.Mesh(this.geo.rock, this.mat.rock);
       const sc = 0.4 + rng() * 0.8;
       m.scale.set(sc, sc * 0.7, sc);
-      m.position.copy(this.pointAt(s + (rng() - 0.5) * 3, lat + (rng() - 0.5) * 2.4)); m.position.y = sc * 0.3;
+      m.position.copy(this.pointAt(s + (rng() - 0.5) * 3, lat + (rng() - 0.5) * 2.4)); m.position.y += sc * 0.3;
       m.rotation.set(rng() * 3, rng() * 3, rng() * 3);
       m.castShadow = true;
       this.group.add(m); ch.meshes.push(m);
     }
-    ch.obstacles.push({ s, lat0: lat - 1.8, lat1: lat + 1.8, len: 1.8, hit: false, type: 'rocks' });
+    ch.obstacles.push({ s, lat0: lat - 1.8, lat1: lat + 1.8, len: 1.8, h: 0.8, hit: false, type: 'rocks' });
   }
 
   _planObstacles(upto) {
-    if (!this.obsPlan) { this.obsPlan = []; this.obsRng = mulberry32((this.seed * 31 + 7) >>> 0); this.nextObs = this.start + 520; }
+    if (!this.obsPlan) { this.obsPlan = []; this.rampPlan = []; this.obsRng = mulberry32((this.seed * 31 + 7) >>> 0); this.nextObs = this.start + 520; }
     const rng = this.obsRng;
     while (this.nextObs < upto) {
       const s = this.nextObs;
       if (!this.endless && s > this.goal - 250) { this.nextObs = Infinity; break; }
       let ok = true;
-      for (let d = -130; d <= 15; d += 5) if (Math.abs(this.curvature(s + d)) > 1 / 260) { ok = false; break; }
+      for (let d = -110; d <= 15; d += 5) if (Math.abs(this.curvature(s + d)) > 1 / 260) { ok = false; break; }
       if (!ok) { this.nextObs += 25; continue; }   // not here: try a bit further on
       const r = rng();
-      this.obsPlan.push({ s, kind: r < 0.45 ? 'log' : r < 0.75 ? 'wreck' : 'rocks', lane: rng() < 0.5 ? -1 : 1, seed: (rng() * 1e9) | 0 });
+      const lane = rng() < 0.5 ? -1 : 1;
+      this.obsPlan.push({ s, kind: r < 0.45 ? 'log' : r < 0.75 ? 'wreck' : 'rocks', lane, seed: (rng() * 1e9) | 0 });
+      // sometimes a plank ramp in the blocked lane: swerve, or hit it and fly over
+      if (rng() < 0.4) this.rampPlan.push({ s: s - 9 - RAMP_L, lane });
       const prog = this.endless ? clamp((s - this.start) / 9000, 0, 1) : clamp((s - this.start) / (this.goal - this.start), 0, 1);
-      this.nextObs += (this.endless ? 480 - 280 * prog : 480 - 220 * prog) + rng() * 160;
+      const step = (this.endless ? 480 - 280 * prog : 480 - 220 * prog) + rng() * 160;
+      // a loose ramp somewhere in between, just for the air
+      const rs = s + step * (0.4 + rng() * 0.2);
+      let flat = rng() < 0.6;
+      for (let d = -40; d <= 20 && flat; d += 5) if (Math.abs(this.curvature(rs + d)) > 1 / 200) flat = false;
+      if (flat && (this.endless || rs < this.goal - 300)) this.rampPlan.push({ s: rs, lane: rng() < 0.5 ? -1 : 1 });
+      this.nextObs += step;
     }
   }
 
   _addWarning(ch, s, lane) {
-    const h = this.headingAt(s);
-    // a row of flares across the blocked lane, a few metres before the obstacle
-    for (let i = 0; i < 3; i++) {
-      const fs = s - 7 - i * 1.5, fl = lane * (1.2 + i * 1.3);
-      const p = this.pointAt(fs, fl);
+    // two guttering flares right in front of the debris (no early warning: watch the road)
+    for (let i = 0; i < 2; i++) {
+      const p = this.pointAt(s - 3.5 - i * 1.2, lane * (1.6 + i * 1.6));
       const core = new THREE.Mesh(this.geo.flare, this.mat.flareCore);
       core.position.copy(p);
       const glow = new THREE.Sprite(this.mat.flare);
-      glow.position.set(p.x, 0.4, p.z); glow.scale.set(2.3, 2.3, 1);
+      glow.position.set(p.x, p.y + 0.3, p.z); glow.scale.set(1.1, 1.1, 1);
       this.group.add(core, glow); ch.meshes.push(core, glow);
     }
-    // warning triangle on the shoulder further back
-    const ws = s - 75;
-    const sign = new THREE.Group();
-    const plate = new THREE.Mesh(this.geo.warn, this.mat.warn);
-    plate.position.y = 2.0;
-    const post = new THREE.Mesh(this.geo.signPost, this.mat.metal);
-    post.scale.y = 0.65;
-    sign.add(plate, post);
-    sign.position.copy(this.pointAt(ws, lane * (SHOULDER + 0.6)));
-    sign.rotation.y = h + Math.PI;
-    this.group.add(sign); ch.meshes.push(sign);
+  }
+
+  _addRamp(ch, s, lane) {
+    const lat = lane * 2.1;
+    const a = this.pointAt(s, lat), b = this.pointAt(s + RAMP_L, lat);
+    const grp = new THREE.Group();
+    const body = new THREE.Mesh(this.geo.ramp, this.mat.ramp);
+    const edge = new THREE.Mesh(this.geo.rampEdge, this.mat.rampEdge);
+    body.castShadow = true; body.receiveShadow = true;
+    grp.add(body, edge);
+    grp.position.copy(a); grp.position.y -= 0.04;
+    grp.rotation.order = 'YXZ';
+    grp.rotation.set(-Math.atan2(b.y - a.y, RAMP_L), this.headingAt(s + RAMP_L / 2), 0);
+    this.group.add(grp); ch.meshes.push(grp);
+    ch.ramps.push({ s0: s, s1: s + RAMP_L, lat0: lat - RAMP_W / 2, lat1: lat + RAMP_W / 2, h: RAMP_H });
   }
 
   _addStation(ch) {
@@ -586,10 +690,10 @@ export class Road {
   }
 
   // check obstacle collisions in a road-space window
-  collide(s, lat, halfWidth = 0.8, halfLen = 2.2) {
+  collide(s, lat, halfWidth = 0.8, halfLen = 2.2, clearance = 0) {
     for (const ch of this.chunks.values()) {
       for (const o of ch.obstacles) {
-        if (o.hit) continue;
+        if (o.hit || clearance > o.h) continue;   // sailing over it
         if (Math.abs(o.s - s) < o.len + halfLen && lat + halfWidth > o.lat0 && lat - halfWidth < o.lat1) {
           o.hit = true;
           return o;
@@ -610,3 +714,30 @@ export class Road {
     this.ground.material.dispose();
   }
 }
+
+const RAMP_W = 2.8, RAMP_L = 5.5, RAMP_H = 0.95;
+
+// a wedge of planks: front edge on the ground, rising to RAMP_H at the far end
+function rampGeometry(w, l, h) {
+  const x = w / 2;
+  const P = [
+    // top slope
+    -x, 0, 0, x, 0, 0, x, h, l, -x, 0, 0, x, h, l, -x, h, l,
+    // sides
+    x, 0, 0, x, 0, l, x, h, l, -x, 0, 0, -x, h, l, -x, 0, l,
+    // back
+    -x, 0, l, x, h, l, x, 0, l, -x, 0, l, -x, h, l, x, h, l,
+  ];
+  const U = [
+    0, 0, 1, 0, 1, 3, 0, 0, 1, 3, 0, 3,
+    0, 0, 1, 0, 1, 0.3, 0, 0, 1, 0.3, 1, 0,
+    0, 0, 1, 0.3, 1, 0, 0, 0, 0, 0.3, 1, 0.3,
+  ];
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(P, 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(U, 2));
+  g.computeVertexNormals();
+  return g;
+}
+
+function sevOf(k) { return k > 1 / 65 ? 4 : k > 1 / 95 ? 3 : k > 1 / 150 ? 2 : 1; }

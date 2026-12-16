@@ -114,11 +114,28 @@ export class UI {
     eye.classList.toggle('warn', !data.watching && data.unwatched > 5);
   }
 
-  hint(text, dur = 4) {
-    const el = $('hud-hint');
-    el.textContent = text;
-    el.classList.add('show');
-    this.hintTimer = dur;
+  // 3, 2, 1, GO (with the controls under the numbers until the light goes)
+  count(text, go = false, keys) {
+    const box = $('hud-count'), num = $('count-num');
+    if (keys !== undefined) $('count-keys').textContent = keys;
+    num.textContent = text;
+    num.classList.toggle('go', go);
+    num.classList.remove('pop'); void num.offsetWidth; num.classList.add('pop');
+    box.classList.add('show');
+    $('count-keys').style.display = go ? 'none' : '';
+    this.hintTimer = go ? 0.9 : 99;
+  }
+
+  pace(p) {
+    const L = $('pace-l'), R = $('pace-r');
+    const cols = ['', '#7fd36a', '#e8c040', '#ff7a20', '#ff2a1a'];
+    const rates = ['', '1s', '.7s', '.45s', '.25s'];
+    for (const [el, d] of [[L, -1], [R, 1]]) {
+      const on = p.dir === d;
+      el.className = `pace-lamp ${d < 0 ? 'left' : 'right'}${on ? ` on s${p.sev}` : ''}`;
+      if (on) { el.style.setProperty('--pc', cols[p.sev]); el.style.setProperty('--pr', rates[p.sev]); }
+    }
+    $('pace-dist').textContent = p.dir === 0 ? '—' : p.dist > 0 ? `${Math.round(p.dist / 10) * 10} m` : '';
   }
 
   sub(text, dur = 3) {
@@ -129,13 +146,14 @@ export class UI {
   }
 
   tick(dt) {
-    if (this.hintTimer > 0) { this.hintTimer -= dt; if (this.hintTimer <= 0) $('hud-hint').classList.remove('show'); }
+    if (this.hintTimer > 0) { this.hintTimer -= dt; if (this.hintTimer <= 0) $('hud-count').classList.remove('show'); }
     if (this.subTimer > 0) { this.subTimer -= dt; if (this.subTimer <= 0) $('hud-sub').classList.remove('show'); }
   }
 
   clearHud() {
     this.hintTimer = this.subTimer = 0;
-    $('hud-hint').classList.remove('show');
+    $('hud-count').classList.remove('show');
+    this.pace({ dir: 0, sev: 0, dist: 0 });
     $('hud-sub').classList.remove('show');
   }
 
