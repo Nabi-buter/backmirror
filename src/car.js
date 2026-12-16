@@ -7,7 +7,7 @@ const MAX_SPEED = 38.5;      // m/s (~139 km/h)
 const OFFROAD_MAX = 20;      // grass slows you down, it does not stop you
 const GEARS = [0, 11, 20, 28.5, 36, 60];
 
-export const EYE = new THREE.Vector3(0.38, 1.21, -0.12);
+export const EYE = new THREE.Vector3(0.38, 1.28, -0.05);
 const HEAD_I = 2200;
 
 export class Car {
@@ -89,10 +89,10 @@ export class Car {
     box(0.12, 0.05, 0.9, M.dash, 0.78, 0.72, -0.05);
     box(0.12, 0.05, 0.9, M.dash, -0.78, 0.72, -0.05);
     // dashboard
-    box(1.62, 0.3, 0.55, M.dash, 0, 0.76, 0.92);
-    box(1.62, 0.06, 0.62, M.dash, 0, 0.93, 0.98, 0.1);
+    box(1.62, 0.3, 0.55, M.dash, 0, 0.7, 0.92);
+    box(1.62, 0.06, 0.62, M.dash, 0, 0.87, 0.98, 0.1);
     // cluster hood
-    box(0.52, 0.05, 0.2, M.dash, 0.38, 1.09, 0.78, -0.2);
+    box(0.48, 0.04, 0.17, M.dash, 0.38, 1.0, 0.82, -0.2);
     // centre stack
     box(0.32, 0.36, 0.18, M.plastic, 0, 0.68, 0.72, -0.2);
     const radio = box(0.2, 0.05, 0.01, new THREE.MeshBasicMaterial({ color: 0x2a6a50 }), 0, 0.78, 0.625, -0.2);
@@ -129,7 +129,7 @@ export class Car {
     box(0.06, 0.06, 2.9, M.paint, -0.86, 0.98, -0.4);
 
     // exterior: hood, sides, trunk
-    box(1.7, 0.08, 1.3, M.paint, 0, 0.93, 1.85, 0.07);
+    box(1.7, 0.08, 1.3, M.paint, 0, 0.86, 1.85, 0.09);
     box(0.04, 0.58, 4.5, M.paint, 0.9, 0.62, 0.05);
     box(0.04, 0.58, 4.5, M.paint, -0.9, 0.62, 0.05);
     box(1.76, 0.58, 0.04, M.paint, 0, 0.62, -2.27);
@@ -164,7 +164,7 @@ export class Car {
     const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 0.05, 12).rotateX(Math.PI / 2), M.plastic);
     wheel.add(hub);
     const wheelMount = new THREE.Group();
-    wheelMount.position.set(0.38, 0.88, 0.4);
+    wheelMount.position.set(0.38, 0.83, 0.42);
     wheelMount.rotation.x = 0.45;
     wheelMount.add(wheel);
     const column = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.04, 0.35, 8).rotateX(Math.PI / 2), M.plastic);
@@ -195,16 +195,16 @@ export class Car {
       return { grp, glass, housing };
     };
     M.housing = new THREE.MeshStandardMaterial({ color: 0x2a2a2c, roughness: 0.35, metalness: 0.3 });
-    this.rearMirror = mkMirror(0.29, 0.088, new THREE.Vector3(0.0, 1.38, 0.5), M.housing, new THREE.Vector3(0, 0, -1));
-    const stem = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.08, 0.02), M.black);
-    stem.position.set(0, 1.44, 0.52);
+    this.rearMirror = mkMirror(0.25, 0.076, new THREE.Vector3(0.0, 1.415, 0.52), M.housing, new THREE.Vector3(0, 0, -1));
+    const stem = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.05, 0.02), M.black);
+    stem.position.set(0, 1.465, 0.53);
     g.add(stem);
     this.sideMirrorL = mkMirror(0.2, 0.14, new THREE.Vector3(1.0, 1.0, 0.66), M.paint, new THREE.Vector3(0.18, 0, -1));
     this.sideMirrorR = mkMirror(0.2, 0.14, new THREE.Vector3(-1.0, 1.0, 0.66), M.paint, new THREE.Vector3(-0.18, 0, -1));
 
     // air freshener hanging from the mirror
     const fr = new THREE.Group();
-    fr.position.set(0, 1.33, 0.5);
+    fr.position.set(0, 1.37, 0.52);
     const string = new THREE.Mesh(new THREE.BoxGeometry(0.003, 0.09, 0.003), M.black);
     string.position.y = -0.045;
     const tree = new THREE.Mesh(new THREE.ShapeGeometry(new THREE.Shape([
@@ -253,7 +253,7 @@ export class Car {
     this.cabin = new THREE.PointLight(0x5a6a8a, 0.5, 3.2, 1.6);
     this.cabin.position.set(0, 1.3, -0.9);
     g.add(this.cabin);
-    this.dashLight.position.set(0.38, 1.0, 0.55);
+    this.dashLight.position.set(0.38, 0.93, 0.55);
     g.add(this.dashLight);
     // dome light (off by default, used for scares)
     this.dome = new THREE.PointLight(0xffe6c0, 0, 2.5, 2);
@@ -274,7 +274,7 @@ export class Car {
     this.clusterTex.colorSpace = THREE.SRGBColorSpace;
     const m = new THREE.Mesh(new THREE.PlaneGeometry(0.44, 0.165),
       new THREE.MeshBasicMaterial({ map: this.clusterTex, color: 0xb0b0b0 }));
-    m.position.set(0.38, 0.99, 0.7);
+    m.position.set(0.38, 0.9, 0.7);
     m.rotation.set(0.3, Math.PI, 0);
     this.group.add(m);
     this.clusterTimer = 0;

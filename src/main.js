@@ -4,6 +4,12 @@ import { settings, records, saveRecords, QUALITY } from './settings.js';
 import { t } from './i18n.js';
 import { Road, DS } from './road.js';
 import { HumanBot } from './bot.js';
+// eyes rest a little below the horizon: more road, less sky
+const BASE_PITCH = -0.045;
+const vfovFor = (hfovDeg, aspect) => {
+  const v = 2 * Math.atan(Math.tan(hfovDeg * Math.PI / 360) / aspect) * 180 / Math.PI;
+  return clamp(v, 22, 82);
+};
 import { Car, EYE } from './car.js';
 import { Monster, makePhantom } from './monster.js';
 import { Environment } from './env.js';
@@ -116,7 +122,7 @@ class Game {
     this.last = performance.now();
     this.look = { yaw: 0, pitch: 0, freeYaw: 0, freePitch: 0, idle: 0 };
     this.shake = 0;
-    this.fov = 60;
+    this.fov = 96;
     this.applyQuality();
     window.addEventListener('resize', () => this.resize());
     this.resize();
@@ -297,7 +303,7 @@ class Game {
     this.checkpointS = START_S;
     this.continues = 0;
     this.bot = null;
-    this.nextSurge = 45 + Math.random() * 30;
+    this.nextSurge = 38 + Math.random() * 25;
     this.phantomT = 0;
     this.phantomCooldown = 35;
     this.watcherCooldown = 60 + Math.random() * 60;
@@ -426,7 +432,7 @@ class Game {
       crash: (k, type) => {
         if (BOT) (window.__log ||= []).push(['crash', type, Math.round(car.s), +car.lat.toFixed(1), +k.toFixed(2)]);
         // no lunge on top of a crash: losing speed is the punishment
-        this.crashGrace = 4;
+        this.crashGrace = 3.5;
         if (this.surgeT > 0) this.surgeT = 0;
         audio.crash(k);
         this.shake = Math.max(this.shake, k * 1.2);
@@ -463,15 +469,15 @@ class Game {
       // DO NOT STOP. Hold the pace and it can only keep its distance (and slowly falls back);
       // drop below it and it closes in fast, the slower you go the faster it comes.
       const prog = endless ? clamp(ts / 480, 0, 1) : clamp((car.s - START_S) / (GOAL_S - START_S - 300), 0, 1);
-      const safe = this.safeSpeed = endless ? lerp(15, 24, prog) : lerp(15, 20.5, prog);
-      const maxGap = endless ? lerp(85, 40, prog) : lerp(85, 50, prog);
+      const safe = this.safeSpeed = endless ? lerp(16, 24.5, prog) : lerp(16, 22, prog);
+      const maxGap = endless ? lerp(80, 38, prog) : lerp(80, 44, prog);
       const v = Math.max(0, car.speed);
       let vm;
       if (v >= safe) {
         vm = v - clamp((maxGap - this.gap) * 0.08, 0, 3) * (this.watching ? 1.6 : 1);
         if (this.gap > maxGap) vm = v + (this.gap - maxGap) * 0.4;
       } else {
-        vm = v + ((safe - v) * 1.25 + 1.5) * (this.watching ? 0.6 : 1);
+        vm = v + ((safe - v) * 1.35 + 1.8) * (this.watching ? 0.6 : 1);
       }
       this.slowT = v < safe ? (this.slowT || 0) + dt : 0;
       this.crashGrace = Math.max(0, (this.crashGrace || 0) - dt);
@@ -494,7 +500,7 @@ class Game {
       this.nextSurge -= dt;
       if (this.surgeT <= 0 && this.crashGrace <= 0 && (this.gap > 22 || this.sinceWatch > 25) && ((this.unwatched > 14 && this.gap < 95) || this.nextSurge <= 0)) {
         this.surgeT = 2.2 + Math.random() * 0.6;
-        this.nextSurge = 45 + Math.random() * 35;
+        this.nextSurge = 38 + Math.random() * 30;
         this.unwatched = 6;
         audio.surge();
         ui.sub(t('sub.surge'), 2.2);
@@ -612,11 +618,13 @@ class Game {
     // the driver's eyes lead into a bend a little
     this.headYaw = damp(this.headYaw || 0, this.mirrorFocus ? 0 : clamp(car.yawRate * 0.12, -0.07, 0.07) + clamp(-car.slipAngle * 0.55, -0.4, 0.4), 3, dt);
     this.camera.position.set(sx + roll * 0.4, sy + heave * shakeOn, 0);
-    this.camera.rotation.set(L.pitch + (sy * 0.8 + ridePitch) * shakeOn, Math.PI + L.yaw + this.headYaw + sx * 0.5, roll + sx * 0.5);
+    this.camera.rotation.set(L.pitch + (this.mirrorFocus ? 0 : BASE_PITCH) + (sy * 0.8 + ridePitch) * shakeOn, Math.PI + L.yaw + this.headYaw + sx * 0.5, roll + sx * 0.5);
     // glancing at a mirror narrows the view a little, like focusing on it
-    const targetFov = this.mirrorFocus ? 40 : 60 + clamp(car.speed / 38, 0, 1) * 8 + (this.surgeT > 0 ? 4 : 0);
-    this.fov = damp(this.fov, targetFov, this.mirrorFocus ? 9 : 4, dt);
-    this.camera.fov = this.fov;
+    // "Hor+" field of view: keep a wide horizontal view on any screen shape, so 4:3 and
+    // tall phones see as much of the road as 16:9, and ultrawide doesn't stretch vertically
+    const hfov = this.mirrorFocus ? 44 : 96 + clamp(car.speed / 38, 0, 1) * 8 + (this.surgeT > 0 ? 4 : 0);
+    this.fov = damp(this.fov, hfov, this.mirrorFocus ? 9 : 4, dt);
+    this.camera.fov = vfovFor(this.fov, this.camera.aspect);
     this.camera.updateProjectionMatrix();
   }
 

@@ -484,7 +484,7 @@ export class Road {
       const r = rng();
       this.obsPlan.push({ s, kind: r < 0.45 ? 'log' : r < 0.75 ? 'wreck' : 'rocks', lane: rng() < 0.5 ? -1 : 1, seed: (rng() * 1e9) | 0 });
       const prog = this.endless ? clamp((s - this.start) / 9000, 0, 1) : clamp((s - this.start) / (this.goal - this.start), 0, 1);
-      this.nextObs += (this.endless ? 520 - 300 * prog : 520 - 230 * prog) + rng() * 160;
+      this.nextObs += (this.endless ? 480 - 280 * prog : 480 - 220 * prog) + rng() * 160;
     }
   }
 
